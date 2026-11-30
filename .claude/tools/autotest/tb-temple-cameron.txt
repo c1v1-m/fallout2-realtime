@@ -1,0 +1,39 @@
+# TURN-BASED, A SCRIPT'S OWN FIGHT (MODS "Combat" Turn-based; the Fallout 2 twin, 2026-11-26, of Fallout 1's
+# tb-hub-lorenzo): no harness help. The end of the Temple of Trials: Cameron (Warrior, ARCAVES floor 2) starts the
+# talk himself; the dude takes his challenge (D-pad down, A, A, A -- m-cameron-fight's replies) and Cameron's own
+# ACTemVil script calls attack() (opAttackComplex outside a fight -> scriptsRequestCombat -> _combat()), which opens
+# an ORIGINAL fight with Cameron first. Unarmed, as the original: he punches through vanilla's AI on his own turn, then
+# it is the dude's turn, AG 8 = 9 AP, green on the strip. `screen` = the presented frame: 1 the dude's turn after
+# Cameron's (curtains open, 9 green bulbs).
+name tb-temple-cameron
+map ARCAVES.MAP
+mapscript on
+seed 1
+duration 24
+cfg realtime_combat 0
+dude elevation 2
+dude tile 14525 rot 1
+dude stat ST 10
+dude stat AG 8
+dude hp 300
+dude skill unarmed 150
+
+tap 4000 DOWN
+tap 4600 A
+tap 6600 A
+tap 8600 A
+screen 18000
+note 23000 end
+
+expect autotest\] start .*combat=tb
+expect \[FLOW/dialog-start\] pid=16777490
+expect \[FLOW/script-attack\] prog=.*ACTemVil\.int self=\d+ pid=16777490 target=18000 .*combat=0
+expect \[COMBAT/tb-begin\] resume=0 atk=\d+ atkPid=16777490 def=18000 .*first=16777490
+expect \[COMBAT/tb-turn\] round=1 who=NPC .*pid=16777490
+expect \[COMBAT/tb-attack\] who=NPC .*pid=16777490 ->id=18000 .*rc=0
+expect \[COMBAT/tb-turn\] round=1 who=DUDE .*ap=9
+expect \[STATE/tb-ap\] ap=9 free=0 turn=DUDE
+expect-count 1 autotest\] screen t=
+# nothing of the realtime fight runs
+expect-not \[FLOW/combat-enter\]
+expect-not \[COMBAT/attack\]

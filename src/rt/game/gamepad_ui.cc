@@ -10968,8 +10968,9 @@ static void gpui_mouse_hook_impl(int* dx, int* dy, int* buttons)
     // ⚠️ AND ONLY WITH THE REALTIME LAYER RUNNING. The world's stick-walk and RT-attack live in
     // combat_rt; without it (realtime off, or a port where it has not landed yet) nothing would move
     // the dude at all. There the world is one more click screen: the right stick drives the pointer
-    // and RT clicks -- vanilla click-to-walk, on the pad.
-    bool inWorld = combat_rt_enabled()
+    // and RT clicks -- vanilla click-to-walk, on the pad. The LAYER, not the combat mode (MODS "Combat"):
+    // Turn-based walks the world on the stick as well.
+    bool inWorld = combat_rt_module_active()
         && !gamepad_ui_menu_active()
         && !in_main_menu
         && !dialog_active()

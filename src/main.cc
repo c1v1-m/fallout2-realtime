@@ -341,6 +341,10 @@ static void main_exit_system()
 // 0x480D4C
 static int _main_load_new(char* mapFileName)
 {
+    // MODS "Combat" as the main menu's Preferences left it: a New Game does not pass through gameReset
+    // after the menu, where a load puts the mode in force.
+    combat_rt_apply_combat_mode("new-game");
+
     _game_user_wants_to_quit = 0;
     _main_show_death_scene = 0;
     gDude->flags &= ~OBJECT_FLAT;

@@ -965,8 +965,26 @@ static int mapLoad(File* stream)
     // Vanilla skips this for a SAVED map because its turn-based combatLoad turns the saved whoHitMeCid
     // back into a pointer. Realtime never does, so a critter that had been fighting when the map was
     // left came back with the cid sitting in the low half of the 8-byte pointer: whoHitMe = 0x1.
-    if ((gMapHeader.flags & 1) == 0 || combat_rt_enabled()) {
+    //
+    // ⚠️ TURN-BASED (MODS "Combat") READS MAPS REALTIME WROTE: a map left in realtime keeps every
+    // fighter's cid, and the original's skip would bring that garbage pointer straight back. Only a
+    // savegame load needs the cids (combatLoad relinks a mid-fight save and clears the rest); a map
+    // walked into never does -- the original's _combat_over had cleared whoHitMe before any exit.
+    if ((gMapHeader.flags & 1) == 0 || combat_rt_enabled() || !_isLoadingGame()) {
         _map_fix_critter_combat_data();
+    }
+
+    // ...and the ENGAGING and damageLastTurn a realtime fight left on a critter of a map walked into in
+    // Turn-based (a load: combatLoad). _combat_begin keeps the one and _combatai_want_to_join counts both,
+    // so that critter would join the first original fight here and refuse every END COMBAT; the original's
+    // _combat_over had cleared them before any exit. Realtime reads them as its own.
+    if (combat_rt_turn_based() && !_isLoadingGame()) {
+        for (Object* critter = objectFindFirst(); critter != nullptr; critter = objectFindNext()) {
+            if (critter->pid != -1 && PID_TYPE(critter->pid) == OBJ_TYPE_CRITTER) {
+                critter->data.critter.combat.maneuver &= ~CRITTER_MANEUVER_ENGAGING;
+                critter->data.critter.combat.damageLastTurn = 0;
+            }
+        }
     }
 
     error = "Error setting map elevation";
@@ -1404,8 +1422,9 @@ static void _map_fix_critter_combat_data()
         // loaded critter whose saved cid != -1 has only the LOW 4 bytes set from disk and whoHitMe is
         // a garbage pointer that crashes _apply_damage's retaliation in realtime. Who-hit-me is
         // meaningless out of combat (re-established when a fight starts), so NULL it unconditionally.
-        // (Turn-based keeps vanilla's rule: combatLoad turns the cid back into a pointer.)
-        if (combat_rt_enabled() || object->data.critter.combat.whoHitMeCid == -1) {
+        // (Turn-based keeps vanilla's rule on a savegame load: combatLoad turns the cid back into a pointer.
+        // A map walked into has no fight to relink, so there it goes too -- MODS "Combat", mapLoad.)
+        if (combat_rt_enabled() || !_isLoadingGame() || object->data.critter.combat.whoHitMeCid == -1) {
             object->data.critter.combat.whoHitMe = nullptr;
         }
     }

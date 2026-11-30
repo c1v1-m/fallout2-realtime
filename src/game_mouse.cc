@@ -2523,7 +2523,12 @@ int gameMouseHandleScrolling(int x, int y, int cursor)
     // ⚠️ NO EDGE SCROLL WHILE THE CAMERA FOLLOWS THE DUDE (fallout1-ce 2026-10-08): realtime centres
     // the camera on the dude every frame, so the screen-edge scroll can only fight it -- a parked
     // pointer on an edge shoved the map, the follow-cam dragged it back, forever.
-    if (combat_rt_enabled()) {
+    //
+    // ⚠️ THE CAMERA'S OWN CONDITION, NOT THE COMBAT MODE (MODS "Combat", 2026-11-26, as Fallout 1): the
+    // follow-cam is the world's and runs in Turn-based too, between fights -- but not inside one
+    // (combat_rt_update is frozen for it), and there the original's edge scroll is the only way a mouse
+    // player looks about.
+    if (combat_rt_module_active() && !combat_rt_tb_fight()) {
         return -1;
     }
 

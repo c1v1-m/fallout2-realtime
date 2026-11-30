@@ -122,6 +122,12 @@ bool gameConfigInit(bool isMapper, int argc, char** argv);
 bool gameConfigSave();
 bool gameConfigExit(bool shouldSave);
 
+// Realtime build: a value for THIS run only, set by the game itself (a self-played test's `cfg` lines,
+// autotest_apply_cfg) -- held out of every save like a command-line [section]key=value. A key the command line
+// already set keeps the command line's value (run.js's --cfg comes after the scenario's own on purpose); returns
+// false then.
+bool gameConfigSetRunOnly(const char* sectionKey, const char* key, const char* value);
+
 } // namespace fallout
 
 // Realtime build: the cfg keys our modules add (shared with fallout1-ce's gconfig.h).

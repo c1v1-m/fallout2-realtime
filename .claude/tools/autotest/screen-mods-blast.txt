@@ -1,7 +1,7 @@
-# The MODS row "Blast ring" (2026-11-08): the pause menu, PREFERENCES, X for MODS, then up four rows from the
-# top (the list wraps), past Rumble, onto it. Shot on Awareness (the default), LB, shot Off, RB back to Awareness,
-# B out of all three.
-# 25 rows at 480 lines in Fallout 2 now (Language is hidden): every row must still fit, the help band below them.
+# The MODS row "Blast ring" (2026-11-08): the pause menu, PREFERENCES, X for MODS, then up onto Combat (row 0; MODS
+# opens on Travel speed under it since 2026-11-26) and four rows from the top (the list wraps), past Rumble, onto it.
+# Shot on Awareness (the default), LB, shot Off, RB back to Awareness, B out of all three.
+# 29 rows at 480 lines in Fallout 2 now (Language is hidden): every row must still fit, the help band below them.
 name screen-mods-blast-f2
 map DESERT1.MAP
 seed 1
@@ -16,7 +16,9 @@ tap 2700 DOWN
 tap 3200 A
 # X opens MODS from Preferences
 tap 4600 X
-# the top row wraps to the bottom: Internal resolution, Screen resolution, Rumble, Blast ring
+# Travel speed up onto Combat, the top row, which wraps to the bottom: Internal resolution, Screen resolution, Rumble,
+# Blast ring
+tap 5400 UP
 tap 5800 UP
 tap 6300 UP
 tap 6800 UP

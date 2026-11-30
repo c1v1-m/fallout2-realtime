@@ -165,6 +165,9 @@ void intface_rt_combat_box_invalidate();
 bool intface_get_combat_box_sound();
 void intface_set_combat_box_sound(bool on);
 void intface_reconcile_weapon_fid();
+// MODS "Combat" Turn-based, at an original fight's start: a non-blocking swap the fight's animationStop cut half-way
+// is finished in the sprite here (its repair, intface_reconcile_weapon_fid, is the frozen main loop's).
+void intface_weapon_swap_cut();
 int intface_reload_weapon();
 bool intface_can_reload_weapon();
 Object* intface_reload_target();

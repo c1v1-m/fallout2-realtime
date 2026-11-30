@@ -1,0 +1,37 @@
+# TURN-BASED ON A 640-WIDE SCREEN (MODS "Combat", D7, 2026-11-26): with no strip beside the bar the realtime RB quick
+# slot sits ON the end-turn box -- and in Turn-based that box is the original's: its curtains and the END TURN / END
+# COMBAT buttons. So in Turn-based the slot is not painted there at all, out of a fight or in one, and the realtime
+# combat box never ticks. Run it on a 640x480 internal screen (scratchpad f2tb/tb640.sh); on a wider one the slot is
+# in its side strip and the box is the original's anyway. The dude has stimpaks bound to RB. A neutral knife raider
+# turns on him at 3 s (the timeline's `hostile`: in Turn-based the original fight, as a script's attack() opens one).
+# `screen` = the presented frame:  1 before the fight: the box shut, no RB slot on it
+#   2 his first turn: curtains open, green lights, END TURN / END COMBAT, no slot over them
+# (Realtime control, the same file with --cfg realtime_combat=1: shot 1 shows the RB slot on the box.)
+name tb-box-640
+map DESERT1.MAP
+seed 1
+duration 14
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude armor 2
+dude wield 8
+dude item 29 12
+dude item 40 3
+dude quickslot rb 40
+
+spawn 16777455 20300 rot 5 wield 4
+
+screen 2000
+hostile 3000 16777455
+screen 10000
+note 13000 end
+
+expect autotest\] start .*combat=tb
+expect autotest\] tb-request atk=\d+ atkPid=16777455 def=\d+ engaging=1 why=hostile-step
+expect \[COMBAT/tb-begin\] resume=0 atk=\d+ atkPid=16777455
+expect \[COMBAT/tb-turn\] round=1 who=DUDE .*ap=8 free=0
+expect-count 2 autotest\] screen t=
+expect-not \[FLOW/combat-enter\]

@@ -763,6 +763,13 @@ int interfaceLoad(File* stream)
 
     interfaceUpdateItems(false, INTERFACE_ITEM_ACTION_DEFAULT, INTERFACE_ITEM_ACTION_DEFAULT);
 
+    // A save made in an original fight (MODS "Combat" Turn-based) left the END TURN / END COMBAT window
+    // open. Loaded in Realtime, its fight is read past (combatLoad) and nothing would ever close the
+    // window again -- that rect is the realtime box's there (intface_rt_combat_box_tick).
+    if (combat_rt_enabled()) {
+        interfaceBarEndButtonsIsVisible = false;
+    }
+
     if (interfaceBarEndButtonsIsVisible != gInterfaceBarEndButtonsIsVisible) {
         if (interfaceBarEndButtonsIsVisible) {
             interfaceBarEndButtonsShow(false);
@@ -1067,6 +1074,10 @@ static int lb_slot_pid = -2;
 static int lb_slot_count = -1;
 static int lb_slot_armed = -1;
 
+// The RB slot was painted ON the end-turn box (no side panel) and nothing has painted the box since -- what
+// Turn-based clears off it before its curtains need the rect (intface_update_heal_slot).
+static bool heal_slot_on_box = false;
+
 void intface_invalidate_heal_slot()
 {
     heal_slot_pid = -2;
@@ -1148,8 +1159,27 @@ static int intface_slot_column_x(int stripW, bool rightOfBar)
 
 void intface_update_heal_slot(Object* item, int count, bool armed)
 {
-    // Turn-based still owns the end-turn box, so stay off.
-    if (gInterfaceBarWindow == -1 || !combat_rt_enabled()) {
+    // The pad's world, in both combat modes (MODS "Combat").
+    if (gInterfaceBarWindow == -1 || !combat_rt_module_active()) {
+        return;
+    }
+
+    // ⚠️ TURN-BASED OWNS THE END-TURN BOX (MODS "Combat"): its curtains and the END TURN / END COMBAT
+    // buttons open on that rect, so on a screen with no side panel the slot is not painted there at all.
+    // One a realtime game left on it (the mode changes at a load) gives way to the box's closed art, but
+    // never over curtains already open (a loaded mid-fight save).
+    if (!combat_rt_enabled() && !intface_side_panel_ok()) {
+        if (heal_slot_on_box && !gInterfaceBarEndButtonsIsVisible) {
+            CacheEntry* handle;
+            Art* art = artLock(buildFid(OBJ_TYPE_INTERFACE, 104, 0, 0, 0), &handle);
+            if (art != nullptr) {
+                intface_rt_box_paint(art, 0, false);
+                artUnlock(handle);
+            }
+            heal_slot_on_box = false;
+        }
+        heal_slot_pid = -2;
+        heal_slot_count = -1;
         return;
     }
 
@@ -1178,16 +1208,19 @@ void intface_update_heal_slot(Object* item, int count, bool armed)
         intface_slot_paint(buffer + pitch * HEAL_SLOT_Y + x, pitch, true, item, count, label, armed);
         Rect rect = { x, HEAL_SLOT_Y, x + HEAL_SLOT_W - 1, HEAL_SLOT_Y + HEAL_SLOT_H - 1 };
         windowRefreshRect(win, &rect);
+        heal_slot_on_box = false;
     } else {
         int x = HEAL_SLOT_X + gInterfaceBarContentOffset;
         intface_slot_paint(gInterfaceWindowBuffer + gInterfaceBarWidth * HEAL_SLOT_Y + x, gInterfaceBarWidth, false, item, count, label, armed);
         windowRefreshRect(gInterfaceBarWindow, &gInterfaceBarEndButtonsRect);
+        heal_slot_on_box = true;
     }
 }
 
 void intface_update_quick_slot_lb(Object* item, int count, bool armed)
 {
-    if (gInterfaceBarWindow == -1 || !combat_rt_enabled() || gInterfaceSidePanelsLeadingWindow == -1) {
+    // The pad's world, in both combat modes (MODS "Combat").
+    if (gInterfaceBarWindow == -1 || !combat_rt_module_active() || gInterfaceSidePanelsLeadingWindow == -1) {
         return;
     }
 
@@ -2291,6 +2324,19 @@ void intface_reconcile_weapon_fid()
     }
 }
 
+// A swap that did not block (out of a fight, interfaceBarSwapHandsAnimatePutAwayTakeOutSequence) can be cut
+// half-way by a Turn-based fight's animationStop. Its forced callbacks still run then, but the body is stood in
+// whatever art the cut left, and the repair above is the main loop's -- which does not run again until the fight
+// is over. So it is done here, at the fight's start; the flag is dropped too, should anything have left it up.
+void intface_weapon_swap_cut()
+{
+    if (gInterfaceBarSwapHandsInProgress) {
+        gInterfaceBarSwapHandsInProgress = false;
+        interfaceBarRefreshMainAction();
+    }
+    intface_reconcile_weapon_fid();
+}
+
 // Is `action` a mode this weapon can actually be switched INTO? ⚠️ Realtime drops the RELOAD entry:
 // reloading has its own binding, and cycling onto it only meant a shot that did not fire.
 static bool intface_item_action_available(InterfaceItemState* itemState, int action)
@@ -2528,8 +2574,13 @@ void interfaceRenderHitPoints(bool animate)
     // Realtime: hand the animation to the frame-loop roll instead of the blocking one below --
     // wherever the frame loop runs, fight or not. Only a screen with a loop of its own (the
     // inventory, a conversation) still gets the vanilla roll, where nothing moves while it plays.
+    //
+    // Turn-based too, between its fights: only combat_rt_update ticks the roll, and a Turn-based fight
+    // never returns to it until the fight is over -- there the original's blocking roll plays instead.
     if (animate
-        && (combat_rt_active() || (combat_rt_enabled() && !inven_any_open() && !GameMode::isInGameMode(GameMode::kDialog)))) {
+        && (combat_rt_active()
+            || (combat_rt_module_active() && !combat_rt_tb_fight() && !inven_any_open()
+                && !GameMode::isInGameMode(GameMode::kDialog)))) {
         intface_hp_roll_start();
         return;
     }
@@ -2641,6 +2692,21 @@ void interfaceRenderActionPoints(int actionPointsLeft, int bonusActionPoints)
     if (combat_rt_enabled()) {
         actionPointsLeft = combat_rt_player_ap();
         bonusActionPoints = combat_rt_move_blocked() ? 0 : combat_rt_bonus_move_ap();
+    }
+
+    // Turn-based (MODS "Combat"): the callers' own numbers, as the original draws them -- green AP and
+    // yellow Bonus Move on his turn, all red (-1) on the others, dark (0, 0) after the fight. Traced once
+    // per change, what the player sees.
+    if (combat_rt_turn_based()) {
+        static int tracedAp = -1000;
+        static int tracedBonus = -1000;
+        if (actionPointsLeft != tracedAp || bonusActionPoints != tracedBonus) {
+            tracedAp = actionPointsLeft;
+            tracedBonus = bonusActionPoints;
+            Object* whose = _combat_whose_turn();
+            trace_event(TRACE_STATE, "tb-ap", "ap=%d free=%d turn=%s", actionPointsLeft, bonusActionPoints,
+                whose == nullptr ? "none" : (whose == gDude ? "DUDE" : "NPC"));
+        }
     }
 
     blitBufferToBuffer(gInterfaceActionPointsBarBackground, 90, 5, 90, gInterfaceWindowBuffer + 14 * gInterfaceBarWidth + gInterfaceBarContentOffset + 316, gInterfaceBarWidth);
@@ -3604,7 +3670,11 @@ static void interfaceBarSwapHandsAnimatePutAwayTakeOutSequence(int previousWeapo
     // REALTIME: DO NOT BLOCK. The loop below pumps input and presents until the swap animation ends,
     // but never runs the game update -- the whole world froze for the swap. Returning leaves the
     // animation registered: the main loop plays it and its two callbacks still fire.
-    if (combat_rt_enabled()) {
+    //
+    // Turn-based too, between fights (the world runs on as in realtime there). Inside its fights the swap
+    // blocks as the original's does: the bar off and the clock up until it is done -- and the pump that
+    // repairs a non-blocking one (intface_reconcile_weapon_fid) is the main loop's, frozen for the fight.
+    if (combat_rt_enabled() || (combat_rt_module_active() && !combat_rt_tb_fight())) {
         return;
     }
 

@@ -26,7 +26,8 @@ fallout1-ce's hunks re-applied by hand, keeping Fallout 2's own rules (sfall exp
 tables, its AI packets).
 
 **Module deltas** — the places where a `src/rt/game` file differs from fallout1-ce (re-apply after a resync):
-- `gamepad_ui.cc`: `inWorld` needs `combat_rt_enabled()`; `gpui_acquire` prefers the padtest pad (`rt_padtest_controller_index`);
+- `gamepad_ui.cc`: `inWorld` needs `combat_rt_module_active()` (the world layer -- MODS "Combat" Turn-based walks the
+  stick too); `gpui_acquire` prefers the padtest pad (`rt_padtest_controller_index`);
   LT + D-pad squad orders and the LT + A squad command mode (`FALLOUT_RT_GAME == 2`, see "Squad orders" and "Squad
   command" below; the mode's flag exists in both games so the wheels and the hook can stand aside for it).
 - `mods_page.cc`: `FALLOUT_RT_GAME` res ini name and `mods_row_visible`.
@@ -38,11 +39,17 @@ tables, its AI packets).
   (`aiGetDistance` / `aiSetDistance`, `FALLOUT_RT_GAME == 2`; Fallout 1 reads no Distance and keeps today's fight);
   the squad command (see "Squad command" below: its orders, the `RTSQ` save section and the Healing Powder / Fallout 2
   kits are `FALLOUT_RT_GAME == 2`; Fallout 1's tables stay empty, so none of it runs there).
+  MODS "Combat" Turn-based (2026-11-26, Fallout 1's switch ported): the squad command is realtime's -- `rt_squad_command`
+  refuses (`why=turn-based`), `combat_rt_squad_members` is 0 (LT + A stays A), `combat_rt_party_follow_held` is off;
+  the save chunk's RTFH, RTFM and RTTF sections are read past in Turn-based (`apply=0`) and RTAP keeps the full pool;
+  `rt_klamath_pasture_tick` sits in `combat_rt_update`'s realtime half.
 - `autotest.cc`: the `worldmap_script_jump` step is `#if FALLOUT_RT_GAME == 1` (F1's world map); two
   scenario keywords fallout1-ce does not have yet: `census` (every critter on every floor, traced at the
   start) and `party` on a spawn (`partyMemberAdd`, a real follower); the `squad` timeline step (F2); the `hostile
   <ms> <pid>` timeline step (a fight that starts when the scenario says) and `script <scripts.lst line>` on a spawn
-  (F2: a companion's own party script, attached before `party` so the party id holds).
+  (F2: a companion's own party script, attached before `party` so the party id holds). The `cfg` lines go in through
+  `gameConfigSetRunOnly` (game_config.cc): held out of every save, and the command line's value wins (run.js's
+  `--cfg`); Fallout 1 takes them from the command line only.
 
 **Fallout 1 Realtime's saves (2026-10-24):** `loadsave.cc` `SaveGameSlot` (vanilla's quick save body with no
 boxes, refuses a dead/KO dude), `QuickSaveGame` (START held → SLOT01 "Quick Save"), `AutoSaveLocation`

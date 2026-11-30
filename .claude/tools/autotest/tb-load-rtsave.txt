@@ -1,0 +1,27 @@
+# TURN-BASED LOADS A REALTIME SAVE MADE MID-FIGHT (MODS "Combat", 2026-11-26): run it right after rtchunk-save-fight,
+# which quick-saves SLOT01 in the middle of a realtime fight with two pistol raiders (⚠️ that one overwrites
+# build/Release/data/SAVEGAME/SLOT01 -- back it up first, put it back after; scratchpad f2tb/tbload.sh does both).
+# Loaded in Turn-based, the realtime chunk's fight state is read past and nothing of it is applied: the AP pool stays
+# full (RTAP kept=full), the fighters are not seeded back (RTFH apply=0), the fled memory is not kept (RTFM apply=0),
+# combatLoad clears every whoHitMe / ENGAGING / damageLastTurn the realtime fight left -- so the two script-less
+# raiders stand, and no fight opens by itself. The quick slots (RTQS) still come back, in both modes.
+name tb-load-rtsave
+map DESERT1.MAP
+loadslot 1
+seed 1
+duration 10
+cfg realtime_combat 0
+
+screen 3000
+note 9000 end
+
+expect \[FLOW/autotest\] loadslot 1 rc=0
+expect \[FLOW/combat-mode\] mode=turn-based .*why=reset
+expect ap-restore\] ap=-?\d+ bonus=-?\d+ kept=full
+expect quick-slots-restore\]
+expect fight-load\] map=0 cur=0 elev=0 saved=2 resolved=0 seeded=0 apply=0
+expect fled-load\] .*apply=0
+expect-not \[FLOW/fight-restore\]
+expect-not \[FLOW/combat-enter\]
+expect-not \[COMBAT/tb-begin\]
+expect-not load-handler-failed

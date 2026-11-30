@@ -1172,9 +1172,25 @@ static float rt_dude_immune_until = 0.0f;
 // knockdown are unaffected. 0 = every damaging hit flinches (old behavior). cfg flinch_dt_factor.
 #define RT_FLINCH_DT_FACTOR 2.0f
 
-// True once combat_rt owns combat. While set, the turn-based combat() scheduler
-// refuses to run, so the old combat mode can never take over.
+// True once combat_rt is up (combat_rt_init .. combat_rt_exit): the world layer -- stick walking, the
+// camera, the pad's world -- whichever combat mode is in force. combat_rt_module_active().
 static bool rt_enabled = false;
+
+// MODS "Combat" (cfg realtime_combat): true = Realtime, the realtime fight below owns every fight and the
+// turn-based _combat() scheduler refuses to run; false = Turn-based, the original game's fights. Read at
+// init, put in force at every load and new game from rt_realtime_pending (combat_rt_apply_combat_mode),
+// never in the middle of a session: nothing of a realtime fight can be torn down live. Code default 1.
+static bool rt_realtime = true;
+static int rt_realtime_pending = 1;
+
+// The world layer may act on the dude now: always in Realtime; in Turn-based only between fights. Inside
+// one vanilla's _combat() owns him -- every hex an AP, every swing a turn -- and a stick walk, a free-move
+// step, an AP top-up or a UI re-enable from here would cheat it. (The main loop is frozen for a Turn-based
+// fight, but not on the frame a loaded mid-fight save resumes it.)
+static bool rt_world_live()
+{
+    return rt_enabled && (rt_realtime || !isInCombat());
+}
 
 // Player action-point pool, same model as the NPC pool (RtActor.ap). Spent on
 // attacks, refilled one point per rt_ap_regen_seconds. Starts "full" via INT_MAX
@@ -2327,7 +2343,7 @@ int combat_rt_pending_damage_on(Object* defender, bool* killClaimed)
         *killClaimed = false;
     }
 
-    if (!rt_enabled || defender == NULL) {
+    if (!combat_rt_enabled() || defender == NULL) {
         return 0;
     }
 
@@ -2449,7 +2465,9 @@ static int rt_heal_dude_lent = 0;    // lent to his HP for a save
 
 bool combat_rt_heal_over_time(Object* critter, int hp, int pid)
 {
-    if (critter == NULL || hp <= 0) {
+    // Turn-based heals at once, as the original: a pool would sit undrained through a whole fight, whose
+    // blocking loops never reach combat_rt_update.
+    if (critter == NULL || hp <= 0 || !combat_rt_enabled()) {
         return false;
     }
 
@@ -5868,7 +5886,8 @@ static void rt_dude_pose_reconcile(float dt)
 {
     static float stuckFor = 0.0f;
 
-    if (obj_dude == NULL || !rt_enabled || dialog_active()) {
+    // Not inside a Turn-based fight (MODS "Combat"): a pose there is the original's, on its own turn.
+    if (obj_dude == NULL || !rt_world_live() || dialog_active()) {
         stuckFor = 0.0f;
         return;
     }
@@ -5942,7 +5961,7 @@ static void rt_reaction_flinch(Object* attacker, Object* defender);
 // a cut heal jab needs (gpui_inject_tick), which real shots cannot be timed to.
 void combat_rt_test_stagger(Object* critter)
 {
-    if (!rt_enabled || critter == NULL || !rt_is_critter(critter) || critter_is_dead(critter)) {
+    if (!combat_rt_enabled() || critter == NULL || !rt_is_critter(critter) || critter_is_dead(critter)) {
         return;
     }
     trace_event(TRACE_FLOW, "test-stagger", "id=%d pid=%d anim=%d t=%.2f", critter->id, critter->pid,
@@ -5952,7 +5971,7 @@ void combat_rt_test_stagger(Object* critter)
 
 void combat_rt_test_knockdown(Object* critter, bool knockout)
 {
-    if (!rt_enabled || critter == NULL || !rt_is_critter(critter) || critter_is_dead(critter) || critter_is_prone(critter)) {
+    if (!combat_rt_enabled() || critter == NULL || !rt_is_critter(critter) || critter_is_dead(critter) || critter_is_prone(critter)) {
         return;
     }
     int flags = DAM_KNOCKED_DOWN | (knockout ? DAM_KNOCKED_OUT : 0);
@@ -6835,7 +6854,7 @@ static void rt_forget_fight_hurts()
 // by `attacker`.
 void combat_rt_note_hurt(Object* critter, Object* attacker)
 {
-    if (!rt_enabled || critter == NULL) {
+    if (!combat_rt_enabled() || critter == NULL) {
         return;
     }
     if (critter == obj_dude) {
@@ -7467,7 +7486,8 @@ static void rt_fled_put(int map, int elevation, int pid, int id, unsigned int no
 // dude's team, corpses, hidden critters and NPC-vs-NPC fighters (engine_target) are never written.
 static int rt_fight_collect(RtFightRestore* out, int max)
 {
-    if (!rt_enabled || obj_dude == NULL || rt_map_exit_committed || rt_cur_map_index() < 0) {
+    // Realtime's fight only (MODS "Combat"): a Turn-based save keeps its fight in the original's own block.
+    if (!combat_rt_enabled() || obj_dude == NULL || rt_map_exit_committed || rt_cur_map_index() < 0) {
         return 0;
     }
     int n = 0;
@@ -7531,8 +7551,10 @@ static int rt_fight_section_read(DB_FILE* stream, int len)
     }
 
     // Read in full either way, so the section after this one stays aligned; applied only to the map the
-    // save is of.
-    bool apply = rt_enabled && obj_dude != NULL && map >= 0 && map == rt_cur_map_index()
+    // save is of. ⚠️ AND ONLY IN REALTIME (MODS "Combat", in force from gameReset before this handler): the
+    // seeded whoHitMe = dude would make every one of them join the first original fight on the floor
+    // (_combatai_want_to_join) and refuse every END COMBAT -- combatLoad has just cleared exactly that.
+    bool apply = combat_rt_enabled() && obj_dude != NULL && map >= 0 && map == rt_cur_map_index()
         && elevation >= 0 && elevation < RT_SAVE_ELEVATIONS;
     Object** list = NULL;
     int listCount = apply ? obj_create_list(-1, elevation, OBJ_TYPE_CRITTER, &list) : 0;
@@ -7609,6 +7631,9 @@ static int rt_fled_section_read(DB_FILE* stream, int len)
     unsigned int now = (unsigned int)game_time();
     int kept = 0;
     int expired = 0;
+    // Realtime's fight rule (MODS "Combat"): a Turn-based game reads past it -- the original remembers no fled
+    // fighters -- and its saves write it empty, as they do the AP pool full.
+    bool apply = combat_rt_enabled();
     for (int i = 0; i < count; i++) {
         int map;
         int elevation;
@@ -7623,7 +7648,7 @@ static int rt_fled_section_read(DB_FILE* stream, int len)
             return -1;
         }
         used += recordBytes;
-        if (map < 0 || elevation < 0 || elevation >= RT_SAVE_ELEVATIONS || rt_fled_count >= RT_FLED_MAX) {
+        if (!apply || map < 0 || elevation < 0 || elevation >= RT_SAVE_ELEVATIONS || rt_fled_count >= RT_FLED_MAX) {
             continue;
         }
         RtFled* e = &rt_fled[rt_fled_count];
@@ -7640,7 +7665,7 @@ static int rt_fled_section_read(DB_FILE* stream, int len)
         rt_fled_count++;
         kept++;
     }
-    trace_event(TRACE_STATE, "fled-load", "saved=%d kept=%d expired=%d", count, kept, expired);
+    trace_event(TRACE_STATE, "fled-load", "saved=%d kept=%d expired=%d apply=%d", count, kept, expired, apply ? 1 : 0);
     return used;
 }
 
@@ -7677,7 +7702,9 @@ static Object* rt_team_fight_member(int team, int elevation, bool free)
 
 void combat_rt_note_team_fight(Object* attackerTeam, Object* defenderTeam)
 {
-    if (!rt_enabled || attackerTeam == NULL || defenderTeam == NULL
+    // Realtime's only (MODS "Combat"): Turn-based fights the encounter at once the original way (the request
+    // wmSetupRandomEncounter makes reaches _combat_begin and its _caiTeamCombatInit), and RTTF is realtime's.
+    if (!combat_rt_enabled() || attackerTeam == NULL || defenderTeam == NULL
         || attackerTeam == obj_dude || defenderTeam == obj_dude) {
         return;
     }
@@ -7711,7 +7738,9 @@ static int rt_team_fight_section_read(DB_FILE* stream, int len)
         || !rt_save_read_int(stream, &tf.attackerTeam) || !rt_save_read_int(stream, &tf.defenderTeam)) {
         return -1;
     }
-    bool apply = tf.map == rt_cur_map_index() && tf.elevation >= 0 && tf.elevation < RT_SAVE_ELEVATIONS;
+    // Realtime only (MODS "Combat"), as RTFH: the re-armed pair is realtime's way back into the fight.
+    bool apply = combat_rt_enabled() && tf.map == rt_cur_map_index() && tf.elevation >= 0
+        && tf.elevation < RT_SAVE_ELEVATIONS;
     if (apply) {
         rt_team_fight = tf;
     }
@@ -7771,7 +7800,7 @@ static int rt_squad_section_read(DB_FILE* stream, int len)
 void combat_rt_rearm_team_fight()
 {
 #if FALLOUT_RT_GAME == 2
-    if (!rt_enabled || isInCombat() || !rt_team_fight_live()) {
+    if (!combat_rt_enabled() || isInCombat() || !rt_team_fight_live()) {
         return;
     }
 
@@ -8004,6 +8033,10 @@ int combat_rt_medic_optout_load(DB_FILE* stream)
 
     // The AP pool, if this save has it (see RT_SAVE_AP_TAG). Anything missing or odd leaves the
     // full pool combat_rt_reset already set. Clamped to the maximum on the first update as usual.
+    // ⚠️ NOT IN TURN-BASED (MODS "Combat", in force from gameReset before this handler): nothing refills
+    // the pool there (combat_rt_update's realtime half), so a Realtime save taken after a shot would lock
+    // every pad price out of a fight for good -- and a Turn-based save would write the lock on again
+    // (Fallout 1's review, 2026-11-26). Full, as reset.
     int tag;
     int ap;
     int bonus;
@@ -8012,13 +8045,15 @@ int combat_rt_medic_optout_load(DB_FILE* stream)
         trace_event(TRACE_STATE, "rt-chunk", "end=ap");
         return 0;
     }
-    if (ap >= 0) {
-        rt_player_ap = ap;
+    if (rt_realtime) {
+        if (ap >= 0) {
+            rt_player_ap = ap;
+        }
+        if (bonus >= 0) {
+            rt_bonus_move_ap = bonus;
+        }
     }
-    if (bonus >= 0) {
-        rt_bonus_move_ap = bonus;
-    }
-    trace_event(TRACE_STATE, "ap-restore", "ap=%d bonus=%d", ap, bonus);
+    trace_event(TRACE_STATE, "ap-restore", "ap=%d bonus=%d kept=%s", ap, bonus, rt_realtime ? "saved" : "full");
 
     // The quick-slot bindings, if this save has them (see RT_SAVE_QS_TAG).
     int qsTag;
@@ -9652,7 +9687,11 @@ static bool rt_stick_segment_start(int rotation, bool run)
 {
     rt_stick_active = false;
 
-    obj_dude->data.critter.combat.ap = stat_level(obj_dude, STAT_MAXIMUM_ACTION_POINTS);
+    // Realtime's engine combat.ap is not its pool (see rt_player_ap), so it is held full for animation.cc.
+    // In Turn-based it IS the original's AP: never topped up here (one top-up in a turn = a free turn).
+    if (combat_rt_enabled()) {
+        obj_dude->data.critter.combat.ap = stat_level(obj_dude, STAT_MAXIMUM_ACTION_POINTS);
+    }
 
     // Running while sneaking would silently fall back to walk (see
     // register_object_run_to_tile); drop sneak first so LT actually runs, same
@@ -12715,7 +12754,7 @@ static bool rt_fled_sees_dude(Object* obj)
 // while `fresh` is being built would be overwritten by it.
 static void rt_fled_reaggro_tick()
 {
-    if (!RT_FLED_MEMORY || rt_fled_count == 0 || !rt_enabled || obj_dude == NULL || dialog_active()
+    if (!RT_FLED_MEMORY || rt_fled_count == 0 || !combat_rt_enabled() || obj_dude == NULL || dialog_active()
         || !rt_is_combatant(obj_dude)) {
         return;
     }
@@ -16589,7 +16628,8 @@ static void rt_squad_fire_refuse_trace(RtActor* a, Object* npc)
 // (combat_rt_critter_fighting).
 bool combat_rt_party_follow_held(Object* critter)
 {
-    if (!rt_enabled || critter == NULL || rt_squad_order_count == 0) {
+    // SQUAD COMMAND is realtime's (MODS "Combat"): in Turn-based every companion follows as its script says.
+    if (!combat_rt_enabled() || critter == NULL || rt_squad_order_count == 0) {
         return false;
     }
     RtSquadOrder* o = rt_squad_order_find(critter);
@@ -19144,6 +19184,13 @@ void combat_rt_init()
     rt_reset_session_state();
     rt_enabled = true;
 
+    // Who owns the fights (MODS "Combat"). Read once here and put in force straight away: nothing has
+    // started yet. Later changes wait for a load or a new game (combat_rt_apply_combat_mode).
+    int realtimeCombat = 1;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_REALTIME_COMBAT_KEY, &realtimeCombat);
+    rt_realtime_pending = realtimeCombat != 0 ? 1 : 0;
+    rt_realtime = rt_realtime_pending != 0;
+
     // Firing cadence: seconds per +1 AP, from config so it's retunable without a
     // rebuild (default RT_AP_REGEN_SECONDS). Floored so a tiny/zero value can't make
     // regen effectively instant (which would un-gate attacks entirely).
@@ -19574,6 +19621,93 @@ void combat_rt_reset()
     rt_script_faded = false;
     rt_player_walk_set = false;
     rt_ui_back_after_reset = true;
+
+    // MODS "Combat" changed since the last load or new game: it takes effect HERE, before the save's
+    // combat block is read (combatLoad is a later load handler, gameReset runs from #0), so the block is
+    // read or skipped by the mode the game will run in.
+    combat_rt_apply_combat_mode("reset");
+}
+
+void combat_rt_apply_combat_mode(const char* why)
+{
+    bool was = rt_realtime;
+    rt_realtime = rt_realtime_pending != 0;
+    trace_event(TRACE_FLOW, "combat-mode", "mode=%s was=%s why=%s", rt_realtime ? "realtime" : "turn-based",
+        was ? "realtime" : "turn-based", why);
+
+    // The original strip is dark out of a fight (_combat_over's 0, 0); realtime kept its pool painted
+    // there, and in Turn-based nothing repaints it until the first fight.
+    if (!rt_realtime) {
+        intface_update_move_points(0, 0);
+    }
+}
+
+int combat_rt_get_realtime_pending()
+{
+    return rt_realtime_pending;
+}
+
+void combat_rt_set_realtime_pending(int realtime)
+{
+    rt_realtime_pending = realtime != 0 ? 1 : 0;
+}
+
+void combat_rt_tb_fight_begin()
+{
+    if (!combat_rt_turn_based() || obj_dude == NULL) {
+        return;
+    }
+
+    // ⚠️ A FIGHT CAN START IN THE MIDDLE OF A FREE WALK (a spatial script, a hostile's attack() on its
+    // heartbeat): the free mover drives the body without a sequence, so _combat_begin's animationStop never
+    // saw it, and he would stand the whole fight in walk art between two hexes. Every hex step of the fight
+    // starts from a hex's centre, as in the original.
+    bool wasFree = rt_fm_active;
+    rt_fm_release();
+    rt_stick_active = false;
+    rt_stick_last_sector = -1;
+    rt_fm_rest_tile = -1;
+
+    // A loot walk queued by A just before (rt_pending_loot): the main loop would take it the frame after
+    // the fight, at no price -- the press belonged to the world the fight interrupted.
+    rt_pending_loot = NULL;
+    rt_pending_loot_kind = 0;
+
+    // Only the main loop steps the HP roll and finishes a swap that did not block; neither runs until the
+    // fight ends. The bar shows the real hit points, and the sprite what the hand holds.
+    intface_hp_roll_cancel();
+    intface_weapon_swap_cut();
+
+    // ⚠️ A WHEEL UP WHEN THE FIGHT OPENS (a script's attack() queued in the very frame the pad opened one,
+    // scripts_check_state running right after gamepad_ui_tick): the wheel had stopped the engine's
+    // background processes (gamepad_ui_tick's pause), and every swing and step of the fight plays on them
+    // -- the first turn would wait for ever on an animation that never runs. The wheel goes and they run
+    // again; _combat_begin had taken the fidget off for the fight, and the restart puts it back, so off
+    // again. The pad's own pause flag lets go on its next tick, after the fight (a second enable is a no-op).
+    bool wheelWasUp = radial_wheel_is_open();
+    if (wheelWasUp) {
+        radial_wheel_close();
+        map_enable_bk_processes();
+        tickersRemove(_dude_fidget);
+    }
+
+    int anim = FID_ANIM_TYPE(obj_dude->fid);
+    int fromX = obj_dude->x;
+    int fromY = obj_dude->y;
+    bool stood = false;
+    if ((fromX != 0 || fromY != 0) && (anim == ANIM_STAND || anim == ANIM_WALK || anim == ANIM_RUNNING)
+        && !critter_is_dead(obj_dude) && !critter_is_prone(obj_dude)) {
+        dude_stand(obj_dude, obj_dude->rotation, -1); // re-centres: combat_rt_dude_rest_offset is off in a fight
+        stood = true;
+    }
+
+    trace_event(TRACE_COMBAT, "tb-begin-dude", "tile=%d from=%d,%d to=%d,%d stood=%d free=%d anim=%d wheel=%d",
+        obj_dude->tile, fromX, fromY, obj_dude->x, obj_dude->y, stood ? 1 : 0, wasFree ? 1 : 0, anim,
+        wheelWasUp ? 1 : 0);
+
+    // ⚠️ THE PAD'S HOOK (its step, D6): what the pad had asked of the world -- a queued heal, slot use, reload,
+    // exit run, deferred A -- is dropped HERE (Fallout 1's gamepad_ui_tb_fight_begin), so none of it is carried
+    // into the fight or out after it.
 }
 
 // Refresh rt_door_tiles for the dude's current tile. Usable, UNLOCKED doors only: pulling the
@@ -19846,7 +19980,8 @@ static void rt_mouse_update()
     Object* previous = rt_mouse_target;
     rt_mouse_target = NULL;
 
-    if (rt_lock_target != NULL || !gamepad_ui_mouse_in_use()) {
+    // Turn-based: a click on an enemy is the original's (gmouse -> _combat_attack_this), never an aim here.
+    if (!combat_rt_enabled() || rt_lock_target != NULL || !gamepad_ui_mouse_in_use()) {
         return;
     }
 
@@ -19962,7 +20097,7 @@ static Object* rt_nearest_visible_hostile()
 
 bool combat_rt_quick_throw_hit_mode(int* hitMode)
 {
-    if (!rt_enabled || obj_dude == NULL || !gamepad_ui_quick_throw_held()) {
+    if (!combat_rt_enabled() || obj_dude == NULL || !gamepad_ui_quick_throw_held()) {
         return false;
     }
     int mode = rt_quick_throw_mode();
@@ -19976,7 +20111,7 @@ bool combat_rt_quick_throw_hit_mode(int* hitMode)
 
 Object* combat_rt_quick_throw_target()
 {
-    if (!rt_enabled || obj_dude == NULL) {
+    if (!combat_rt_enabled() || obj_dude == NULL) {
         return NULL;
     }
     int hitMode = rt_quick_throw_mode();
@@ -19990,7 +20125,7 @@ Object* combat_rt_quick_throw_target()
 
 bool combat_rt_request_throw(Object* target)
 {
-    if (!rt_enabled || obj_dude == NULL || target == NULL) {
+    if (!combat_rt_enabled() || obj_dude == NULL || target == NULL) {
         return false;
     }
     int hitMode = rt_quick_throw_mode();
@@ -20196,6 +20331,15 @@ static bool rt_kb_mod_held(SDL_Keymod mask)
 void combat_rt_poll_gamepad()
 {
     if (obj_dude == NULL || !rt_is_combatant(obj_dude)) {
+        return;
+    }
+
+    // A Turn-based fight is the original's: none of this walks him there, and nothing here may top up his
+    // AP (rt_stick_segment_start). The latches go, so the walk after the fight starts from a fresh push.
+    if (!rt_world_live()) {
+        rt_fm_release();
+        rt_stick_active = false;
+        rt_stick_last_sector = -1;
         return;
     }
 
@@ -20473,6 +20617,14 @@ void combat_rt_poll_gamepad()
             trace_event(TRACE_INPUT, "stick-stop", "t=%.2f", rt_clock);
             rt_traced_stick_on = false;
         }
+    }
+
+    // TURN-BASED: walking is all of this poll. The lock, the aim and the attack below are the realtime
+    // fight's; there a fight is started and fought the original way (_combat_attack_this -> _combat()).
+    // The mouse still lets go of its Diablo press (rt_mouse_update returns before it aims).
+    if (!combat_rt_enabled()) {
+        rt_mouse_update();
+        return;
     }
 
     // --- Right-stick lock-on aiming -------------------------------------------
@@ -21419,7 +21571,7 @@ float combat_rt_flinch_seconds()
 
 float combat_rt_time_scale()
 {
-    if (!rt_enabled) {
+    if (!combat_rt_enabled()) {
         return 1.0f;
     }
 
@@ -22708,6 +22860,15 @@ static bool rt_squad_command(Object* who, int order, Object* target, int tile, c
     if (order < 0 || order >= COMBAT_RT_ORDER_COUNT || !rt_enabled || obj_dude == NULL) {
         return false;
     }
+    // ⚠️ SQUAD COMMAND IS REALTIME'S (MODS "Combat", 2026-11-26). In a Turn-based fight every companion takes its
+    // own original turn (its AI packet, COMBAT CONTROL), and between fights an order could only park a post or a
+    // pick that the next fight's turns ignore. So nothing is ordered there: LT + A opens no mode
+    // (combat_rt_squad_members), and LT + D-pad is refused with the buzz, as with nobody to order.
+    if (!combat_rt_enabled()) {
+        trace_event(TRACE_ACTION, "squad-order", "order=%s target=- companions=0 skipped=0 why=turn-based",
+            rt_squad_order_names[order]);
+        return false;
+    }
     // The Distance each order writes (design B's three), RT_DIST_NONE = none. ⚠️ Every order listed: a missing entry
     // would be 0, RT_DIST_STAY_CLOSE -- a "Stay close" written into every companion's AI packet, which the save keeps.
     static const int distances[] = {
@@ -23059,7 +23220,9 @@ bool combat_rt_squad_command(Object* who, int order, Object* target, int tile)
 int combat_rt_squad_members(Object** out, int max)
 {
 #if FALLOUT_RT_GAME == 2
-    if (!rt_enabled || obj_dude == NULL || out == NULL) {
+    // Nobody to order in Turn-based (rt_squad_command): LT + A stays what A always was there, as with no
+    // companion on the map.
+    if (!combat_rt_enabled() || obj_dude == NULL || out == NULL) {
         return 0;
     }
     return rt_squad_who_list(NULL, out, max);
@@ -23641,7 +23804,7 @@ void combat_rt_flight_launched(Object* projectile, int tile)
 // o's sprite is in view, or when there is no view to speak of.
 static bool rt_offscreen_edge_point(Object* o, float* x, float* y)
 {
-    if (!rt_enabled || o == NULL || obj_dude == NULL || display_win == -1 || obj_dude->tile == -1
+    if (!combat_rt_enabled() || o == NULL || obj_dude == NULL || display_win == -1 || obj_dude->tile == -1
         || o->tile == -1 || o->elevation != obj_dude->elevation) {
         return false;
     }
@@ -24873,18 +25036,31 @@ void combat_rt_update(float dt)
         return;
     }
 
-    rt_clear_lost_turn(obj_dude);
-    for (int i = 0; i < rt_actor_count; i++) {
-        rt_clear_lost_turn(rt_actors[i].obj);
-    }
+    // ⚠️ TWO HALVES (MODS "Combat", from Fallout 1 2026-11-24). The WORLD half -- the clock, the HP roll, the heal
+    // pool's beat, stick walking, the camera, tap-A loot, the weapon sprite, the scene lock -- runs whichever mode
+    // fights. The REALTIME FIGHT half -- the registry and its AI (squad orders, sight and search, allies, the
+    // medic, chems, fleeing, regen by proximity), the commits and reactions, the warm bit, the AP pool and its
+    // strip, the XP award -- runs only in Realtime: in Turn-based vanilla's _combat() owns gCombatState,
+    // combat.ap and the pending attack, and nothing here may touch them. A Turn-based fight blocks inside
+    // _combat(), so this does not even run during one -- except on the frame a loaded mid-fight save resumes it
+    // (rt_world_live).
+    bool realtime = rt_realtime;
+
+    if (realtime) {
+        rt_clear_lost_turn(obj_dude);
+        for (int i = 0; i < rt_actor_count; i++) {
+            rt_clear_lost_turn(rt_actors[i].obj);
+        }
 #if FALLOUT_RT_GAME == 1
-    // The Master's boss fight (his guards, horde and scream) is Fallout 1's story, found by F1 pids.
-    rt_master_guards_tick();
+        // The Master's boss fight (his guards, horde and scream) is Fallout 1's story, found by F1 pids.
+        rt_master_guards_tick();
 #else
-    // Torr's pasture: Torr and the bugmen fight more than the dude (rt_klamath_pasture_tick).
-    rt_klamath_pasture_tick();
+        // Torr's pasture: Torr and the bugmen fight more than the dude (rt_klamath_pasture_tick) -- his design for
+        // realtime's fight; the original's pasture is its own scripts'.
+        rt_klamath_pasture_tick();
 #endif
-    rt_psy_fx_tick(dt); // before the wheel freeze below: a pulse must not hang violet behind a wheel
+        rt_psy_fx_tick(dt); // before the wheel freeze below: a pulse must not hang violet behind a wheel
+    }
 
     // A RADIAL WHEEL FREEZES COMBAT. Picking a stimpak, a weapon or an ammo type is a decision, not
     // an action -- in a pausable tactical game you make it with the world held still. Returning
@@ -24901,7 +25077,8 @@ void combat_rt_update(float dt)
 
     // The fight ended last frame: the map scripts get their look now, as vanilla's did at
     // combat_over, and nothing else runs this frame -- one of them may change the map.
-    if (rt_map_update_on_exit) {
+    // (Realtime's fight end only; Turn-based runs vanilla's own after _combat_over.)
+    if (realtime && rt_map_update_on_exit) {
         rt_map_update_on_exit = false;
         if (!rt_engaged && !isInCombat() && !dialog_active()) {
             trace_event(TRACE_FLOW, "combat-exit-map-update", "t=%.2f", rt_clock);
@@ -24947,7 +25124,10 @@ void combat_rt_update(float dt)
 
     // ...and so are the combat curtains on the bar's end-turn box: open while a fight is live,
     // shut once it is over (the held D-pad right, or nobody left to fight). See intface.cc.
-    intface_rt_combat_box_tick(rt_engaged, dt);
+    // Realtime's own: in Turn-based that rect belongs to vanilla's curtains and END buttons.
+    if (realtime) {
+        intface_rt_combat_box_tick(rt_engaged, dt);
+    }
 
     // Conversation just closed -> hold the NPCs for a beat (see rt_npc_hold_until). Detected as a
     // true->false edge on dialog_active() rather than hooked into gdialog, so it covers every way a
@@ -24975,19 +25155,21 @@ void combat_rt_update(float dt)
 
     // Mid-combat map exit: with the dude on an exit grid it ends combat this frame so the queued
     // transition fires (immediately, as in vanilla). Runs before the commit/registry work so the
-    // teardown is clean.
-    rt_update_map_exit(dt);
+    // teardown is clean. (Realtime's: Turn-based leaves a fight by vanilla's quit flag, map.cc.)
+    if (realtime) {
+        rt_update_map_exit(dt);
 
-    // Escape granted: combat was torn down this frame for the queued map transition. Bail out
-    // BEFORE the registry refresh / engagement recompute below -- otherwise the hostiles still
-    // on this map instantly re-register and re-set COMBAT_STATE_0x01, so map_check_state (run
-    // later this same frame, gated on !isInCombat()) never sees combat as ended and the
-    // transition is missed ("map-exit-go" logs, but the map never changes).
-    // Hold combat torn down until the destination map actually loads
-    // (combat_rt_notify_objects_freed clears the flag from obj_remove_all).
-    if (rt_map_exit_committed) {
-        combat_state &= ~COMBAT_STATE_0x01;
-        return;
+        // Escape granted: combat was torn down this frame for the queued map transition. Bail out
+        // BEFORE the registry refresh / engagement recompute below -- otherwise the hostiles still
+        // on this map instantly re-register and re-set COMBAT_STATE_0x01, so map_check_state (run
+        // later this same frame, gated on !isInCombat()) never sees combat as ended and the
+        // transition is missed ("map-exit-go" logs, but the map never changes).
+        // Hold combat torn down until the destination map actually loads
+        // (combat_rt_notify_objects_freed clears the flag from obj_remove_all).
+        if (rt_map_exit_committed) {
+            combat_state &= ~COMBAT_STATE_0x01;
+            return;
+        }
     }
 
     // (The Combat Speed slider is sampled at the top of this function now, before dt is scaled.)
@@ -24996,22 +25178,27 @@ void combat_rt_update(float dt)
     // (keyboard via handle_input before this tick, stick via poll_gamepad below).
     rt_move_input_age += dt;
 
-    // Track the dude's own death/gib/knockdown for the watchdog (he isn't in the
-    // actor registry).
-    rt_note_result_change(obj_dude, rt_dude_last_results, obj_dude->data.critter.combat.results);
-    rt_dude_last_results = obj_dude->data.critter.combat.results;
+    if (realtime) {
+        // Track the dude's own death/gib/knockdown for the watchdog (he isn't in the
+        // actor registry).
+        rt_note_result_change(obj_dude, rt_dude_last_results, obj_dude->data.critter.combat.results);
+        rt_dude_last_results = obj_dude->data.critter.combat.results;
 
-    // Anti-stunlock for the dude (symmetric with NPCs): accumulate/decay his continuous-
-    // flinch timer + open his immunity window, so heavy enemy focus-fire can't flinch-lock
-    // him to death without a chance to act. Endurance scales how fast he shrugs it off.
-    rt_update_flinch_state(obj_dude, dt);
+        // Anti-stunlock for the dude (symmetric with NPCs): accumulate/decay his continuous-
+        // flinch timer + open his immunity window, so heavy enemy focus-fire can't flinch-lock
+        // him to death without a chance to act. Endurance scales how fast he shrugs it off.
+        rt_update_flinch_state(obj_dude, dt);
+    }
 
     rt_frame_dt = dt;
 
     // Put back any sub-tile offset an attack's registration or its end-of-sequence re-centre threw
-    // away -- BEFORE the movement handlers below read obj->x/y. See rt_swing_keep_tick.
-    rt_swing_keep_tick();
-    rt_shot_tail_tick();
+    // away -- BEFORE the movement handlers below read obj->x/y. See rt_swing_keep_tick. (Realtime
+    // swings only: nothing arms them in Turn-based.)
+    if (realtime) {
+        rt_swing_keep_tick();
+        rt_shot_tail_tick();
+    }
 
     // ...and put a body back on its feet when an animation left it standing in a pose nothing owns
     // any more (a ladder, a flight of stairs). See rt_dude_pose_reconcile.
@@ -25023,7 +25210,9 @@ void combat_rt_update(float dt)
     // register an approach animation + open the loot window via callback -- safe
     // from here, but NOT from the input hook that queued it (modal re-entrancy).
     // One queued just before a script's scene began is dropped: it would cut the scene's walk.
-    if (rt_pending_loot != NULL && combat_rt_script_ui_locked()) {
+    // ...and so is one waiting when a Turn-based fight is already on (a loaded mid-fight save's first
+    // frame): vanilla's turn decides what a loot costs there.
+    if (rt_pending_loot != NULL && (combat_rt_script_ui_locked() || !rt_world_live())) {
         rt_pending_loot = NULL;
         rt_pending_loot_kind = 0;
     }
@@ -25043,6 +25232,8 @@ void combat_rt_update(float dt)
         combat_rt_note_player_walk(serialBefore);
     }
 
+    // The follow camera is the world's, in both modes (gameMouseHandleScrolling keeps the edge scroll off
+    // on exactly this condition, or the two fight over the view).
     if (rt_enabled) {
         // During a script's scene the view is the script's (tile_set_center), as in vanilla, where
         // the camera never followed the dude. The cleared tile makes the camera snap back to him
@@ -25052,7 +25243,33 @@ void combat_rt_update(float dt)
         } else {
             rt_follow_cam(dt);
         }
-        rt_offscreen_shooters_tick(); // after the camera: "out of view" is a question about the view
+        if (realtime) {
+            rt_offscreen_shooters_tick(); // after the camera: "out of view" is a question about the view
+        }
+    }
+
+    if (!realtime) {
+        // TURN-BASED: the world half's tail, and nothing of the realtime fight below. The original fights
+        // (_combat() and its blocking loops) keep the warm bit, combat.ap, the pending attack, the AP strip
+        // and the XP to themselves.
+        rt_missing_art_scan();
+        // The sprite holds what the hand holds: a swap out of a fight does not block (interface.cc).
+        intface_reconcile_weapon_fid();
+        if (obj_dude != NULL) {
+            int hudAc = stat_level(obj_dude, STAT_ARMOR_CLASS);
+            if (hudAc != rt_last_hud_ac) {
+                rt_last_hud_ac = hudAc;
+                intface_update_ac(false);
+            }
+        }
+        rt_script_ui_lock_tick();
+        // The un-stick below, between fights only: in one the original disables the bar for every turn
+        // that is not his and for his own swings, and that is the rule, not a stuck lock.
+        if (rt_world_live() && anim_busy_blocking(obj_dude) == 0 && !intface_is_enabled() && !combat_rt_script_ui_locked()) {
+            game_ui_enable();
+            gmouse_3d_refresh();
+        }
+        return;
     }
 
     rt_refresh_timer -= dt;
@@ -25923,7 +26140,22 @@ void combat_rt_update(float dt)
 
 bool combat_rt_enabled()
 {
+    return rt_enabled && rt_realtime;
+}
+
+bool combat_rt_module_active()
+{
     return rt_enabled;
+}
+
+bool combat_rt_turn_based()
+{
+    return rt_enabled && !rt_realtime;
+}
+
+bool combat_rt_tb_fight()
+{
+    return rt_enabled && !rt_realtime && isInCombat();
 }
 
 bool combat_rt_dude_moving()
@@ -25950,7 +26182,7 @@ int combat_rt_player_max_ap()
 // and therefore handing out a flat max-AP bonus for the whole fight.
 int combat_rt_critter_ap(Object* critter)
 {
-    if (!rt_enabled || critter == NULL) {
+    if (!combat_rt_enabled() || critter == NULL) {
         return -1;
     }
 
@@ -25970,6 +26202,15 @@ int combat_rt_critter_ap(Object* critter)
 
 int combat_rt_player_ap()
 {
+    // ⚠️ THE PAD'S PRICE IN A TURN-BASED FIGHT GOES HERE, FIRST (MODS "Combat", the pad's step D6): there it is the
+    // dude's own combat.ap, as Fallout 1's rt_tb_pays reads it.
+
+    // Turn-based out of a fight: the realtime pool does not run there (nothing drains or refills it), and the
+    // original prices nothing out of a fight -- full, whatever was left in it.
+    if (rt_enabled && !rt_realtime) {
+        return combat_rt_player_max_ap();
+    }
+
     // Clamp: rt_player_ap is the INT_MAX sentinel until the first update frame
     // clamps it down, so report the cap until then.
     int maxAp = combat_rt_player_max_ap();
@@ -25994,7 +26235,7 @@ int combat_rt_player_ap()
 // while the dude is already walking around freely.
 bool combat_rt_move_blocked()
 {
-    return rt_enabled && rt_engaged && rt_move_blocked;
+    return combat_rt_enabled() && rt_engaged && rt_move_blocked;
 }
 
 // The Bonus Move reserve -- see rt_bonus_move_ap. 0 without the perk, and 0 out of a fight ON
@@ -26002,7 +26243,7 @@ bool combat_rt_move_blocked()
 // nothing for the reserve to pay for, and bulbs lit for it would claim otherwise.
 int combat_rt_bonus_move_ap()
 {
-    if (!rt_enabled || !rt_engaged) {
+    if (!combat_rt_enabled() || !rt_engaged) {
         return 0;
     }
 
@@ -26027,7 +26268,7 @@ int combat_rt_bonus_move_ap()
 // the first point almost immediately.
 void combat_rt_zero_ap(Object* critter)
 {
-    if (!rt_enabled || critter == NULL) {
+    if (!combat_rt_enabled() || critter == NULL) {
         return;
     }
 
@@ -26123,7 +26364,10 @@ bool combat_rt_handle_input(int keyCode)
     // Top up the dude's combat AP before processing any movement/attack input.
     // While the in-combat bit is set, anim.cc truncates moves at ap <= 0; doing
     // this here (before input) guarantees a WASD move never starts AP-starved.
-    obj_dude->data.critter.combat.ap = stat_level(obj_dude, STAT_MAXIMUM_ACTION_POINTS);
+    // Realtime only: in Turn-based combat.ap is the original's AP and is never refilled from here.
+    if (combat_rt_enabled()) {
+        obj_dude->data.critter.combat.ap = stat_level(obj_dude, STAT_MAXIMUM_ACTION_POINTS);
+    }
 
     // (W/A/S/D used to step single tiles here, four of the six directions. Walking on the keyboard is
     // the arrows now, read as a stick in combat_rt_poll_gamepad; see gamepad_ui_handle_key.)
@@ -26142,7 +26386,8 @@ bool combat_rt_handle_input(int keyCode)
     // on something to use, open or talk to stays vanilla's (an enemy is the attack, rt_mouse_update's).
     // The hex cursor, the right button (vanilla's toggle), a skill or use-on cursor, the bar and the
     // menus are untouched. Real buttons only -- the pad's synthesised clicks never set SDL's state.
-    if (keyCode == -2 && rt_mouse_hold_walk && gamepad_ui_mouse_in_use() && rt_mouse_cursor_mode()) {
+    // Between fights in Turn-based too; in its fights a press is the original's click (walk for AP, attack).
+    if (keyCode == -2 && rt_mouse_hold_walk && rt_world_live() && gamepad_ui_mouse_in_use() && rt_mouse_cursor_mode()) {
         Uint32 real = SDL_GetMouseState(NULL, NULL);
         int buttons = mouse_get_buttons();
         int mx;
@@ -26177,7 +26422,8 @@ bool combat_rt_handle_input(int keyCode)
     // non-hostile critter (or a hostile out of range) is left unconsumed so it
     // falls through to game_handle_input's normal explore-mode action (talk,
     // examine, use) -- otherwise clicking a peaceful NPC would attack it.
-    if (keyCode == -2 && (mouse_get_buttons() & MOUSE_EVENT_LEFT_BUTTON_DOWN) != 0) {
+    // Realtime only: in Turn-based the click goes on to vanilla (gmouse -> _combat_attack_this -> _combat()).
+    if (combat_rt_enabled() && keyCode == -2 && (mouse_get_buttons() & MOUSE_EVENT_LEFT_BUTTON_DOWN) != 0) {
         Object* target = object_under_mouse(OBJ_TYPE_CRITTER, false, map_elevation);
         if (target != NULL && target != obj_dude && rt_is_combatant(target) && rt_is_hostile(target)) {
             int hitMode = rt_player_hit_mode();
@@ -26220,7 +26466,7 @@ bool combat_rt_is_engaging(Object* obj)
     if (obj == NULL || obj_dude == NULL) {
         return false;
     }
-    if (!rt_enabled) {
+    if (!combat_rt_enabled()) {
         return isInCombat() && rt_is_hostile(obj);
     }
 
@@ -26312,7 +26558,7 @@ static bool rt_dude_in_fight()
 
 bool combat_rt_under_threat()
 {
-    if (!rt_enabled) {
+    if (!combat_rt_enabled()) {
         return isInCombat();
     }
 
@@ -26362,7 +26608,7 @@ bool combat_rt_under_threat()
 // sets every actor RT_IDLE and drops rt_engaged, so this goes false the moment he ends the fight.
 bool combat_rt_fight_in_view()
 {
-    if (!rt_enabled) {
+    if (!combat_rt_enabled()) {
         return isInCombat();
     }
 
@@ -26580,7 +26826,7 @@ void combat_rt_terminate_from_script()
 // victim would not have aggroed a frame later; this only closes the death hole.
 void combat_rt_notify_victim(Object* attacker, Object* victim)
 {
-    if (!rt_enabled || attacker == NULL || victim == NULL) {
+    if (!combat_rt_enabled() || attacker == NULL || victim == NULL) {
         return;
     }
 
@@ -26651,7 +26897,8 @@ void combat_rt_notify_victim(Object* attacker, Object* victim)
 
 void combat_rt_notify_attack(Object* attacker, Object* defender)
 {
-    if (!rt_enabled || attacker == NULL || defender == NULL) {
+    // Realtime's (MODS "Combat"): in Turn-based a script's attack() asks for the original fight itself.
+    if (!combat_rt_enabled() || attacker == NULL || defender == NULL) {
         return;
     }
 
@@ -26746,7 +26993,12 @@ void combat_rt_notify_objects_freed()
             combat_is_attack_pending() ? 1 : 0, rt_inflight_count, rt_actor_count, rt_clock);
     }
 
-    combat_clear_pending_attack();
+    // Realtime's pending attack only: in Turn-based the pending attack and _combat_turn_running are vanilla's
+    // own bookkeeping (_combat_anim_finished commits, _combat_turn_run waits on it), and a load ends the fight
+    // through _combat_over_from_load before anything is freed.
+    if (combat_rt_enabled()) {
+        combat_clear_pending_attack();
+    }
     rt_abandon_encounter(); // map has unloaded -- also clears any queued escape transition
 
     // Every body in the table is about to be freed. obj_remove_all calls us at its TOP, so this
@@ -26796,7 +27048,10 @@ void combat_rt_notify_objects_freed()
 // (apply_damage -> combatai_check_retaliation -> combatai_rating(defender->whoHitMe)), so a
 // freed-mid-fight attacker = an ACCESS_VIOLATION on the next hit against any survivor that it
 // had hit. Clear every reference to `removed` here, at the one chokepoint where individual
-// objects are freed, so no whoHitMe ever dangles. No-op for non-critters / outside realtime.
+// objects are freed, so no whoHitMe ever dangles. No-op for non-critters / without the module.
+// ⚠️ IN TURN-BASED TOO: the world layer's own pointers (the tap-A loot target, the mouse's, the lock)
+// outlive a corpse erased between a press and the frame that acts on it whichever mode fights, and the
+// whoHitMe scrub is a pure dangling-pointer fix.
 void combat_rt_notify_critter_removed(Object* removed)
 {
     // An explosive projectile being freed (its sequence ended, or the map is going): the attack that
@@ -26809,7 +27064,7 @@ void combat_rt_notify_critter_removed(Object* removed)
         }
     }
 
-    if (removed == NULL || !combat_rt_enabled() || FID_TYPE(removed->fid) != OBJ_TYPE_CRITTER) {
+    if (removed == NULL || !rt_enabled || FID_TYPE(removed->fid) != OBJ_TYPE_CRITTER) {
         return;
     }
 
@@ -27144,7 +27399,7 @@ static void rt_update_map_exit(float dt)
 // was set.
 bool combat_rt_player_attack(Object* target)
 {
-    if (!rt_enabled || obj_dude == NULL || target == NULL || target == obj_dude) {
+    if (!combat_rt_enabled() || obj_dude == NULL || target == NULL || target == obj_dude) {
         return false;
     }
     if (!rt_is_targetable(target) || !rt_is_hostile(target)) {
@@ -27299,10 +27554,11 @@ void combat_rt_set_free_move(bool enabled)
 // stood at x=22 when Y swapped hands.
 //
 // False -- vanilla behaviour -- when free movement is off, or the dude is on another tile than the one
-// the offset was measured on (knocked back, moved by a script, a fresh map).
+// the offset was measured on (knocked back, moved by a script, a fresh map). False inside a Turn-based
+// fight too: vanilla's hex steps start from the tile centre, so there he re-centres as the original does.
 bool combat_rt_dude_rest_offset(int* x, int* y)
 {
-    if (!rt_free_move || !combat_rt_enabled() || obj_dude == NULL
+    if (!rt_free_move || !rt_world_live() || obj_dude == NULL
         || rt_fm_rest_tile == -1 || obj_dude->tile != rt_fm_rest_tile) {
         return false;
     }
@@ -27404,7 +27660,7 @@ int combat_rt_get_bonus_move_refill()
 // the walk was cut.
 bool combat_rt_critter_fighting(Object* critter)
 {
-    if (!rt_enabled || !rt_engaged || critter == NULL) {
+    if (!combat_rt_enabled() || !rt_engaged || critter == NULL) {
         return false;
     }
     for (int i = 0; i < rt_actor_count; i++) {
@@ -27421,7 +27677,7 @@ bool combat_rt_critter_fighting(Object* critter)
 // See RT_WEAPON_AMNESTY_SECONDS.
 bool combat_rt_weapon_amnesty()
 {
-    return rt_enabled && (isInCombat() || rt_clock - rt_last_fight_clock < RT_WEAPON_AMNESTY_SECONDS);
+    return combat_rt_enabled() && (isInCombat() || rt_clock - rt_last_fight_clock < RT_WEAPON_AMNESTY_SECONDS);
 }
 
 // Called by apply_damage (combat.cc) for a critter an attack hit WITHOUT being aimed at -- a burst's
@@ -27429,7 +27685,7 @@ bool combat_rt_weapon_amnesty()
 // See rt_forgive_stray for the rule and the report.
 bool combat_rt_forgive_stray(Object* attacker, Object* bystander, Object* intended)
 {
-    if (!rt_enabled || !rt_forgive_stray || attacker == NULL || bystander == NULL || intended == NULL) {
+    if (!combat_rt_enabled() || !rt_forgive_stray || attacker == NULL || bystander == NULL || intended == NULL) {
         return false;
     }
     if (attacker != obj_dude && !isPartyMember(attacker)) {

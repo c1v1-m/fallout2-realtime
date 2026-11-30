@@ -1397,8 +1397,12 @@ int _action_ranged(Attack* attack, int anim)
                     fl->explosionFid = buildFid(OBJ_TYPE_MISC, explosionFrmId, 0, 0, 0);
 
                     // For combat_rt: the blast goes off the moment this projectile wears that art.
-                    action_rt_explosive_projectile = projectile;
-                    action_rt_explosion_fid = fl->explosionFid;
+                    // Realtime only, like the two below: nothing takes it in Turn-based (MODS "Combat"), and
+                    // a pointer left here outlives the projectile's erase.
+                    if (combat_rt_enabled()) {
+                        action_rt_explosive_projectile = projectile;
+                        action_rt_explosion_fid = fl->explosionFid;
+                    }
                 } else if (fl->thrown && !fl->eraseAtEnd && combat_rt_enabled()) {
                     // ⚠️ A THROWN KNIFE OR ROCK HITS WHEN IT ARRIVES TOO: it lands wearing its own item
                     // art again (the flight's tail), so that fid is its "explosion".

@@ -3594,11 +3594,12 @@ static void _object_move(int index)
         // translation is handled independently by walk_smooth_offset (below), decoupled from the
         // frame; and all of a critter's walk facings share a frame count, so the preserved index
         // stays valid (clamped after the fid swap just in case). The dude already moves
-        // continuously via anim_extend_move, and turn-based is untouched: both reset to 0 as before.
+        // continuously via anim_extend_move and resets to 0 as before. The world layer's in both
+        // combat modes (MODS "Combat"): a leg's look, no rule.
         // ⚠️ RUNNING TOO, when the body is already running: a chase leg is usually a run, and its
         // stride restarted at frame 0 at the start of every leg. Only from a run, though -- the run
         // cycle has its own frame count, and a run that starts from a stand should start at its top.
-        bool rtWalkContinuous = combat_rt_enabled() && object != gDude
+        bool rtWalkContinuous = combat_rt_module_active() && object != gDude
             && FID_TYPE(object->fid) == OBJ_TYPE_CRITTER
             && (sad_entry->anim == ANIM_WALK
                 || (sad_entry->anim == ANIM_RUNNING && prevAnim == ANIM_RUNNING));
@@ -3628,7 +3629,7 @@ static void _object_move(int index)
             }
         }
 
-        if (combat_rt_enabled() && FID_TYPE(object->fid) == OBJ_TYPE_CRITTER
+        if (combat_rt_module_active() && FID_TYPE(object->fid) == OBJ_TYPE_CRITTER
             && (sad_entry->anim == ANIM_WALK || sad_entry->anim == ANIM_RUNNING)) {
             walk_smooth_seed(object, seedX, seedY);
         }
@@ -3665,12 +3666,14 @@ static void _object_move(int index)
     // EVERY critter in realtime (not just the dude): NPC walk art lurches the same way --
     // the radscorpion's NW facing front-loads its motion in big jumps and reads as "fast"
     // even though its per-tile time is normal -- so smoothing the within-tile motion fixes
-    // that. Turn-based keeps the original art-driven motion.
+    // that. The world layer's, so Turn-based has it too, its fights included (MODS "Combat",
+    // 2026-11-26, as Fallout 1): the frames a tile takes, the crossing and its AP are the art's own
+    // either way, and a camera that follows the dude in a fight would judder without it.
     // ⚠️ RUNNING IS IN TOO. It never was: the gate said ANIM_WALK, so a run crossed a tile in 2.5
     // art frames of raw hot-spot offsets. There is nothing walk-specific about a constant-velocity
     // ramp.
     int stepDone = -1;
-    if (combat_rt_enabled() && FID_TYPE(object->fid) == OBJ_TYPE_CRITTER
+    if (combat_rt_module_active() && FID_TYPE(object->fid) == OBJ_TYPE_CRITTER
         && (sad_entry->anim == ANIM_WALK || sad_entry->anim == ANIM_RUNNING)) {
         stepDone = walk_smooth_offset(object, rotation, sad_entry->anim, &frameX, &frameY);
     }
@@ -3702,7 +3705,11 @@ static void _object_move(int index)
     //
     // Deriving from animationComputeTicksPerFrame every time makes the whole block idempotent: run it once or a
     // hundred times on the same step and the answer is identical.
-    if (combat_rt_enabled()
+    //
+    // The world layer's (travel speed, the Agility run, the limp), so Turn-based has it between its fights;
+    // INSIDE one the original's pace holds -- a crippled leg costs its AP per hex there instead -- and
+    // _combat_begin's animationStop ends every sequence, so no re-timed tpf is carried into the fight.
+    if ((combat_rt_module_active() && !combat_rt_tb_fight())
         && (sad_entry->anim == ANIM_WALK || sad_entry->anim == ANIM_RUNNING)) {
         float scale = 1.0f;
         bool retime = false;
@@ -3792,7 +3799,7 @@ static void _object_move(int index)
                     // Realtime: in a script's scene, refused by someone who is walking on -- tried again
                     // in a moment (walk_retry_tick).
                     int blockerAnim = FID_ANIM_TYPE(v12->fid);
-                    if (combat_rt_enabled() && object != gDude && combat_rt_script_ui_locked()
+                    if (combat_rt_module_active() && object != gDude && combat_rt_script_ui_locked()
                         && FID_TYPE(v12->fid) == OBJ_TYPE_CRITTER
                         && (blockerAnim == ANIM_WALK || blockerAnim == ANIM_RUNNING)) {
                         walk_retry_note(object, sad_entry->field_24, object->elevation, sad_entry->anim);
@@ -5904,7 +5911,8 @@ unsigned int animationComputeTicksPerFrame(Object* object, int fid)
     //   - a DRUG INJECTION (ANIM_MAGIC_HANDS_MIDDLE inside anim_set_injection_timing): the average of
     //     Agility, Intelligence and Perception -- "nesmíš být dement a vědět jak to píchnout... abys
     //     věděl kam to píchnout". Its length is also the dude's one-injection-at-a-time lock.
-    if (anim_weapon_swap_stat_factor > 0.0f && combat_rt_enabled()
+    // In Turn-based between fights too (the world layer); inside its fights the original's pace.
+    if (anim_weapon_swap_stat_factor > 0.0f && (combat_rt_module_active() && !combat_rt_tb_fight())
         && object != NULL && FID_TYPE(object->fid) == OBJ_TYPE_CRITTER) {
         bool swapType = animType == ANIM_TAKE_OUT || animType == ANIM_PUT_AWAY;
         bool reloading = (animType == ANIM_STAND || swapType)
@@ -6494,10 +6502,11 @@ static AnimLastStep* anim_last_step_find(Object* obj)
     return NULL;
 }
 
-// Every move step of an NPC: when it landed, in which gait, and how long it lasts.
+// Every move step of an NPC: when it landed, in which gait, and how long it lasts. The world layer's, in
+// Turn-based between its fights (an original fight walks each NPC in one sequence on its own turn).
 static void anim_note_move_step(Object* obj, int anim, unsigned int time, unsigned int stepMs)
 {
-    if (!combat_rt_enabled() || obj == NULL || obj == gDude || FID_TYPE(obj->fid) != OBJ_TYPE_CRITTER) {
+    if (!(combat_rt_module_active() && !combat_rt_tb_fight()) || obj == NULL || obj == gDude || FID_TYPE(obj->fid) != OBJ_TYPE_CRITTER) {
         return;
     }
 
@@ -6522,7 +6531,7 @@ static void anim_note_move_step(Object* obj, int anim, unsigned int time, unsign
 // A new leg in the same gait waits until the step the last leg ended on has had its time.
 static bool anim_move_cadence_hold(Object* obj, int anim, unsigned int time)
 {
-    if (!combat_rt_enabled() || obj == NULL || obj == gDude) {
+    if (!(combat_rt_module_active() && !combat_rt_tb_fight()) || obj == NULL || obj == gDude) {
         return false;
     }
 

@@ -4,6 +4,7 @@
 #include "game/anim.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,6 +124,15 @@ namespace fallout {
 //   reaction <seconds>                 the dodger's reaction time (default 0.3)
 //   provoke                            every critter already on the dude's floor turns hostile (as a
 //                                      base alarm does) -- it still has to see him before it comes
+//   cfg <key> <value>                  a [preferences] value for THIS run (run.js also passes it on the command
+//                                      line; never saved to fallout2.cfg), read back as [FLOW/autotest] cfg
+//                                      -- `cfg realtime_combat 0` plays the run in Turn-based (MODS "Combat").
+//                                      There `spawn ... hostile`, `provoke` and the timeline's `hostile` start an
+//                                      ORIGINAL fight at once, as a script's attack() does: ENGAGING, and one
+//                                      combat request from the first of them at the dude. The bot and
+//                                      autotest_tick do not run inside a Turn-based fight (it blocks in
+//                                      _combat()): such a test is a timeline, whose steps run in every
+//                                      get_input, the fight's included.
 //   tactical on|off                    MODS "Tactical AI" for this run (default: as the cfg says)
 //   projectiles on|off                 MODS "Projectiles" for this run
 //   promptword on|off                  MODS "Name the action" for this run (the word beside the action icon)
@@ -188,6 +198,8 @@ namespace fallout {
 //                                      (noheal / healagain: Y's healing switch, 2026-11-13). Traced `squad ... ok=`
 //   hostile <ms> <pid>                 the nearest critter of that pid turns on the dude (as a script's attack(); it
 //                                      still has to perceive him) -- a fight that starts when the scenario says
+//   key <ms> <code>                    a key typed (the keyboard's queue, GNW_add_input_buffer): e.g. 32, the END
+//                                      TURN button's code, read by a Turn-based fight's own loop (MODS "Combat")
 //
 //   buttons: a b x y back guide start leftstick rightstick leftshoulder rightshoulder dpup dpdown
 //            dpleft dpright, or A B X Y BACK START L3 R3 LB RB UP DOWN LEFT RIGHT
@@ -385,6 +397,7 @@ enum {
     AT_STEP_HOSTILE, // index = pid: the nearest critter of it turns on the dude, as a script's attack() does
     AT_STEP_MOUSE, // index = dx, value = dy: what a real mouse says on the next frame (autotest_take_mouse)
     AT_STEP_SCREEN, // a screenshot of the PRESENTED frame -- the screen surface itself, not a recomposition (at_dump_presented)
+    AT_STEP_KEY, // index = a key code, as if typed (GNW_add_input_buffer): the keyboard's own keys (from Fallout 1)
 };
 
 enum {
@@ -678,9 +691,16 @@ static bool at_parse_step(char** tok, int n)
     bool hostile = strcmp(tok[0], "hostile") == 0;
     bool mouse = strcmp(tok[0], "mouse") == 0;
     bool screen = strcmp(tok[0], "screen") == 0;
+    bool key = strcmp(tok[0], "key") == 0;
     if (!button && !tap && !axis && !open && !note && !walkto && !talk && !shot && !mapgo && !clock && !area && !wmat
-        && !squad && !hostile && !mouse && !screen) {
+        && !squad && !hostile && !mouse && !screen && !key) {
         return false;
+    }
+    // key <ms> <code>: a key typed, as the keyboard queues it -- e.g. 32, the END TURN button's own code, inside a
+    // Turn-based fight (MODS "Combat"), whose loops read the keyboard and not the main loop's layers.
+    if (key && n >= 3) {
+        at_add_step(at_step_time(tok[1]), AT_STEP_KEY, atoi(tok[2]), 0);
+        return true;
     }
     // screen <ms>: what the monitor shows (at_dump_presented) -- `shot` cannot see a picture that never reached it.
     if (screen && n >= 2) {
@@ -1071,9 +1091,13 @@ void autotest_apply_cfg()
     if (!at_active) {
         return;
     }
+    // ⚠️ FOR THIS RUN ONLY, AND THE COMMAND LINE WINS (2026-11-26, MODS "Combat"): run.js also passes every `cfg` line
+    // as [preferences]key=value and its --cfg after them, which the config took already (gameConfigInit) -- setting the
+    // scenario's value again here undid a `--cfg realtime_combat=1` replay of a Turn-based file. And a MODS close
+    // saves the whole config: gameConfigSetRunOnly keeps the value out of fallout2.cfg, as the command line's is.
     for (int i = 0; i < at_cfg_count; i++) {
-        bool ok = config_set_string(&game_config, GAME_CONFIG_PREFERENCES_KEY, at_cfg_key[i], at_cfg_value[i]);
-        trace_event(ok ? TRACE_FLOW : TRACE_ERR, "autotest", "cfg %s=%s ok=%d", at_cfg_key[i], at_cfg_value[i], ok ? 1 : 0);
+        bool set = gameConfigSetRunOnly(GAME_CONFIG_PREFERENCES_KEY, at_cfg_key[i], at_cfg_value[i]);
+        trace_event(TRACE_FLOW, "autotest", "cfg %s=%s src=%s", at_cfg_key[i], at_cfg_value[i], set ? "line" : "cmdline");
     }
 }
 
@@ -1179,6 +1203,27 @@ static void at_wield(Object* critter, int pid, int hand)
 }
 
 static void at_tl_start();
+
+// Turn-based (MODS "Combat"): an ORIGINAL fight starts the way a script's attack() starts one outside a
+// fight (opAttackComplex): the attackers are ENGAGING, and one asks for combat at the dude.
+// scriptsHandleRequests opens it on the main loop's next frame -- that one first, then the dude
+// (_combat_sequence_init); ENGAGING survives _combat_begin, so the others join at the end of round 1.
+static void at_tb_request(Object* attacker, int engaging, const char* why)
+{
+    CombatStartData combat;
+    memset(&combat, 0, sizeof(combat));
+    combat.attacker = attacker;
+    combat.defender = obj_dude;
+    combat.actionPointsBonus = 0;
+    combat.accuracyBonus = 0;
+    combat.damageBonus = 0;
+    combat.minDamage = 0;
+    combat.maxDamage = INT_MAX;
+    combat.overrideAttackResults = 0;
+    scriptsRequestCombat(&combat);
+    trace_event(TRACE_FLOW, "autotest", "tb-request atk=%d atkPid=%d def=%d engaging=%d why=%s", attacker->id,
+        attacker->pid, obj_dude->id, engaging, why);
+}
 
 void autotest_setup_world()
 {
@@ -1414,6 +1459,7 @@ void autotest_setup_world()
         }
         if (sp->hostile) {
             // As a script's "attack the player" does: hostile, but it still has to perceive you.
+            // (Turn-based: combat_rt_notify_attack does nothing there; see at_tb_request below.)
             combat_rt_notify_attack(critter, obj_dude);
         }
 #if FALLOUT_RT_GAME == 2
@@ -1454,22 +1500,57 @@ void autotest_setup_world()
             critter->data.critter.hp);
     }
 
+    // Turn-based: the hostile spawns open the original fight (at_tb_request), the first one at the dude.
+    Object* tbAttacker = NULL;
+    int tbEngaging = 0;
+    if (combat_rt_turn_based()) {
+        for (int i = 0; i < at_spawn_count; i++) {
+            Object* c = at_spawns[i].obj;
+            if (c == NULL || !at_spawns[i].hostile || critter_is_dead(c)) {
+                continue;
+            }
+            c->data.critter.combat.maneuver |= CRITTER_MANEUVER_ENGAGING;
+            tbEngaging++;
+            if (tbAttacker == NULL) {
+                tbAttacker = c;
+            }
+        }
+    }
+
     if (at_provoke) {
         Object** list = NULL;
         int count = obj_create_list(-1, elevation, OBJ_TYPE_CRITTER, &list);
         int provoked = 0;
+        Object* nearest = NULL;
         for (int i = 0; i < count; i++) {
             Object* c = list[i];
             if (c == obj_dude || critter_is_dead(c)) {
                 continue;
             }
             combat_rt_notify_attack(c, obj_dude);
+            if (combat_rt_turn_based()) {
+                if ((c->data.critter.combat.maneuver & CRITTER_MANEUVER_ENGAGING) == 0) {
+                    c->data.critter.combat.maneuver |= CRITTER_MANEUVER_ENGAGING;
+                    tbEngaging++;
+                }
+                if (nearest == NULL || obj_dist(c, obj_dude) < obj_dist(nearest, obj_dude)) {
+                    nearest = c;
+                }
+            }
             provoked++;
         }
         if (list != NULL) {
             obj_delete_list(list);
         }
+        // ...the nearest provoked one asks, unless a hostile spawn already does.
+        if (tbAttacker == NULL) {
+            tbAttacker = nearest;
+        }
         trace_event(TRACE_FLOW, "autotest", "provoked %d critters", provoked);
+    }
+
+    if (tbAttacker != NULL) {
+        at_tb_request(tbAttacker, tbEngaging, at_provoke ? "provoke" : "hostile");
     }
 
 #if FALLOUT_RT_GAME == 2
@@ -1542,8 +1623,10 @@ void autotest_setup_world()
         trace_event(TRACE_WARN, "autotest", "the `at` plan is ignored -- the timeline owns the pad");
     }
 
-    trace_event(TRACE_FLOW, "autotest", "start scenario=%s file=%s map=%s seed=%d duration=%.0f dude=%d spawns=%d pad=%d steps=%d",
-        at_name, at_file, at_map_name, at_seed, at_duration, obj_dude->tile, at_spawn_count, at_joy_index, at_step_count);
+    // ...and which combat mode runs (MODS "Combat"): the start line ends with it.
+    trace_event(TRACE_FLOW, "autotest", "start scenario=%s file=%s map=%s seed=%d duration=%.0f dude=%d spawns=%d pad=%d steps=%d combat=%s",
+        at_name, at_file, at_map_name, at_seed, at_duration, obj_dude->tile, at_spawn_count, at_joy_index, at_step_count,
+        combat_rt_enabled() ? "rt" : "tb");
     // The `cfg` lines went in before the trace was open (autotest_apply_cfg): what the game holds now, read back.
     for (int i = 0; i < at_cfg_count; i++) {
         char* now = NULL;
@@ -1901,9 +1984,15 @@ static void at_tl_bk()
             at_button((SDL_GameControllerButton)st->index, st->value != 0);
             trace_event(TRACE_FLOW, "autotest", "pad t=%d %s=%d", t, at_button_name(st->index), st->value);
             break;
+        case AT_STEP_KEY:
+            GNW_add_input_buffer(st->index);
+            trace_event(TRACE_FLOW, "autotest", "key t=%d code=%d", t, st->index);
+            break;
         case AT_STEP_SCREEN:
             at_dump_presented();
-            trace_event(TRACE_FLOW, "autotest", "screen t=%d", t);
+            // Where the view and the dude stood: a follow camera keeps the two on one tile.
+            trace_event(TRACE_FLOW, "autotest", "screen t=%d view=%d dude=%d", t, gCenterTile,
+                obj_dude != NULL ? obj_dude->tile : -1);
             break;
         case AT_STEP_MOUSE:
             at_mouse_dx += st->index;
@@ -2029,6 +2118,17 @@ static void at_tl_bk()
             Object* critter = at_nearest_of_pid(st->index);
             if (critter != NULL) {
                 combat_rt_notify_attack(critter, obj_dude);
+                // Turn-based: the original fight, as a script's attack() opens one (at_tb_request) -- or, with one
+                // already on, joins it at the round's end, as opAttackComplex's in-combat branch does.
+                if (combat_rt_turn_based()) {
+                    if (!isInCombat()) {
+                        critter->data.critter.combat.maneuver |= CRITTER_MANEUVER_ENGAGING;
+                        at_tb_request(critter, 1, "hostile-step");
+                    } else if ((critter->data.critter.combat.maneuver & CRITTER_MANEUVER_ENGAGING) == 0) {
+                        critter->data.critter.combat.maneuver |= CRITTER_MANEUVER_ENGAGING;
+                        critter->data.critter.combat.whoHitMe = obj_dude;
+                    }
+                }
             }
             trace_event(TRACE_FLOW, "autotest", "hostile t=%d pid=%d id=%d tile=%d", t, st->index,
                 critter != NULL ? critter->id : -1, critter != NULL ? critter->tile : -1);

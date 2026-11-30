@@ -1,7 +1,8 @@
-# The MODS row "Bonus Move" (2026-11-17, his „Ano, udělej“): PREFERENCES, X for MODS, then up eight rows from the top
-# (the list wraps): Internal resolution, Screen resolution, Rumble, Blast ring, Name the action, Projectiles, Attackers at
-# once, onto it. `screen` = the presented frame. Shots: 1 on "Half turn" (the default), 2 LB -> "Fast", 3 RB RB -> "Turn";
-# then LB back to Half turn and B out of all three. 28 rows at 480 lines in Fallout 2 now.
+# The MODS row "Bonus Move" (2026-11-17, his „Ano, udělej“): PREFERENCES, X for MODS, then up onto Combat (row 0; MODS
+# opens on Travel speed under it since 2026-11-26) and eight rows from the top (the list wraps): Internal resolution,
+# Screen resolution, Rumble, Blast ring, Name the action, Projectiles, Attackers at once, onto it. `screen` = the
+# presented frame. Shots: 1 on "Half turn" (the default), 2 LB -> "Fast", 3 RB RB -> "Turn"; then LB back to Half turn
+# and B out of all three. 29 rows at 480 lines in Fallout 2 now.
 name screen-mods-bonus-move
 map DESERT1.MAP
 seed 1
@@ -16,7 +17,8 @@ tap 2700 DOWN
 tap 3200 A
 # X opens MODS from Preferences
 tap 4600 X
-# the top row wraps to the bottom: up eight rows onto Bonus Move
+# Travel speed up onto Combat, the top row, which wraps to the bottom: up eight rows onto Bonus Move
+tap 5400 UP
 tap 5800 UP
 tap 6200 UP
 tap 6600 UP

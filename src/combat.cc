@@ -2135,11 +2135,21 @@ int combatLoad(File* stream)
     }
 
     if (!isInCombat()) {
+        // Turn-based (MODS "Combat") loads saves realtime wrote, whose fighters keep a cid in whoHitMe --
+        // on x64 half a pointer -- and the ENGAGING and damageLastTurn no _combat_over ever cleared there.
+        // Either one makes _combatai_want_to_join say yes: that critter would join the first original
+        // fight on its floor and refuse every END COMBAT. Out of a fight the original has none of the
+        // three (its _combat_over cleared them), so they go.
+        bool clearAll = combat_rt_turn_based();
         Object* obj = objectFindFirst();
         while (obj != nullptr) {
             if (PID_TYPE(obj->pid) == OBJ_TYPE_CRITTER) {
-                if (obj->data.critter.combat.whoHitMeCid == -1) {
+                if (clearAll || obj->data.critter.combat.whoHitMeCid == -1) {
                     obj->data.critter.combat.whoHitMe = nullptr;
+                }
+                if (clearAll) {
+                    obj->data.critter.combat.maneuver &= ~CRITTER_MANEUVER_ENGAGING;
+                    obj->data.critter.combat.damageLastTurn = 0;
                 }
             }
             obj = objectFindNext();
@@ -2153,6 +2163,29 @@ int combatLoad(File* stream)
     if (fileReadInt32(stream, &_list_com) == -1) return -1;
     if (fileReadInt32(stream, &_list_noncom) == -1) return -1;
     if (fileReadInt32(stream, &_list_total) == -1) return -1;
+
+    // Turn-based reading a mid-fight block that lists nobody, where a real one always lists at least the dude
+    // (Fallout 1's realtime once wrote such blocks; a guard here costs nothing). Read past its one cid and
+    // load it as an out-of-fight save -- the realtime rescue's answer.
+    if (_list_total == 0 && combat_rt_turn_based()) {
+        int skip;
+        if (fileReadInt32(stream, &skip) == -1) return -1; // the dude's cid
+        trace_event(TRACE_WARN, "combat-load-tb", "an empty turn-based block (list_total=0): loaded out of combat");
+        gCombatState &= ~COMBAT_STATE_0x01;
+        _combat_turn_running = 0;
+        _combat_free_move = 0;
+        _combat_exps = 0;
+        _list_com = 0;
+        _list_noncom = 0;
+        for (Object* obj = objectFindFirst(); obj != nullptr; obj = objectFindNext()) {
+            if (PID_TYPE(obj->pid) == OBJ_TYPE_CRITTER) {
+                obj->data.critter.combat.whoHitMe = nullptr;
+                obj->data.critter.combat.maneuver &= ~CRITTER_MANEUVER_ENGAGING;
+                obj->data.critter.combat.damageLastTurn = 0;
+            }
+        }
+        return 0;
+    }
 
     if (objectListCreate(-1, gElevation, OBJ_TYPE_CRITTER, &_combat_list) != _list_total) {
         objectListFree(_combat_list);
@@ -2668,6 +2701,10 @@ static void _combat_begin(Object* attacker)
         }
 
         gCombatState |= COMBAT_STATE_0x01;
+
+        // MODS "Combat" Turn-based: the world layer lets go of the dude (the free mover, a cut swap, the
+        // HP roll) and stands him on his hex -- after the warm bit, so the re-centre sees a fight.
+        combat_rt_tb_fight_begin();
 
         tileWindowRefresh();
         gameUiDisable(0);
@@ -3200,32 +3237,46 @@ void _combat_turn_run()
 
         _process_bk();
 
+        // (MODS "Combat" Turn-based: the enemies' turns -- and the dude's own swings and steps -- play out
+        // in this loop and the AI's waits on it. The pad takes no input here: a press made now is dropped,
+        // not queued for his turn or for after the fight. The pad's own mouse hook runs inside _process_bk
+        // above; anything else it needs during these waits -- its camera -- hooks in HERE, the pad's step.)
+
         renderPresent();
         sharedFpsLimiter.throttle();
     }
 }
+
+// Why the dude's last turn loop ended (_combat_input), for the Turn-based trace ([COMBAT/tb-turn-end]).
+static const char* combat_input_why = "end-turn";
 
 // 0x4227F4
 static int _combat_input()
 {
     ScopedGameMode gm(GameMode::kPlayerTurn);
 
+    combat_input_why = "end-turn";
+
     while ((gCombatState & COMBAT_STATE_0x02) != 0) {
         sharedFpsLimiter.mark();
 
         if ((gCombatState & COMBAT_STATE_0x08) != 0) {
+            combat_input_why = "end-combat";
             break;
         }
 
         if ((gDude->data.critter.combat.results & (DAM_KNOCKED_OUT | DAM_DEAD | DAM_LOSE_TURN)) != 0) {
+            combat_input_why = "down";
             break;
         }
 
         if (_game_user_wants_to_quit != 0) {
+            combat_input_why = "quit";
             break;
         }
 
         if (_combat_end_due_to_load != 0) {
+            combat_input_why = "load";
             break;
         }
 
@@ -3240,10 +3291,12 @@ static int _combat_input()
         }
 
         if (gDude->data.critter.combat.ap <= 0 && _combat_free_move <= 0) {
+            combat_input_why = "ap-out";
             break;
         }
 
         if (keyCode == KEY_SPACE) {
+            combat_input_why = "space";
             break;
         }
 
@@ -3253,6 +3306,12 @@ static int _combat_input()
             _scripts_check_state_in_combat();
             gameHandleKey(keyCode, true);
         }
+
+        // ⚠️ THE MAIN LOOP IS FROZEN FOR THE WHOLE FIGHT (MODS "Combat" Turn-based): gamepad_ui_tick and
+        // combat_rt_update do not run until _combat() returns, only the pad's mouse hook (inside inputGetInput)
+        // does. A controller's turn -- walking for AP, the lock and RT, the wheels, the END TURN press -- is
+        // pumped from HERE, after the keys above and before the frame is presented, and only while it is his
+        // turn (this loop); enemy turns spin in _combat_turn_run and take no pad input. (The pad's step, D6.)
 
         renderPresent();
         sharedFpsLimiter.throttle();
@@ -3296,6 +3355,33 @@ static void _combat_set_move_all()
     }
 }
 
+// The Turn-based fight's round (MODS "Combat"), 1 from _combat(), for its trace lines.
+static int combat_tb_round = 0;
+
+// [COMBAT/tb-turn]: a critter's turn begins (lost = it loses it; resume = a loaded fight goes on).
+static void combat_tb_trace_turn(Object* critter, bool lost, bool resume)
+{
+    if (!combat_rt_turn_based()) {
+        return;
+    }
+    trace_event(TRACE_COMBAT, "tb-turn", "round=%d who=%s id=%d pid=%d ap=%d free=%d hp=%d tile=%d lost=%d resume=%d",
+        combat_tb_round, critter == gDude ? "DUDE" : "NPC", critter->id, critter->pid,
+        critter->data.critter.combat.ap, critter == gDude ? _combat_free_move : 0, critter->data.critter.hp,
+        critter->tile, lost ? 1 : 0, resume ? 1 : 0);
+}
+
+// [COMBAT/tb-turn-end]: what it has left, and why it ended (the dude's: combat_input_why).
+static void combat_tb_trace_turn_end(Object* critter, const char* why)
+{
+    if (!combat_rt_turn_based()) {
+        return;
+    }
+    trace_event(TRACE_COMBAT, "tb-turn-end", "round=%d who=%s id=%d pid=%d ap=%d free=%d hp=%d tile=%d why=%s",
+        combat_tb_round, critter == gDude ? "DUDE" : "NPC", critter->id, critter->pid,
+        critter->data.critter.combat.ap, critter == gDude ? _combat_free_move : 0, critter->data.critter.hp,
+        critter->tile, why);
+}
+
 // 0x42299C
 static int _combat_turn(Object* obj, bool a2)
 {
@@ -3304,6 +3390,7 @@ static int _combat_turn(Object* obj, bool a2)
     attackInit(&_main_ctd, obj, nullptr, HIT_MODE_PUNCH, HIT_LOCATION_TORSO);
 
     if ((obj->data.critter.combat.results & (DAM_KNOCKED_OUT | DAM_DEAD | DAM_LOSE_TURN)) != 0) {
+        combat_tb_trace_turn(obj, true, a2);
         obj->data.critter.combat.results &= ~DAM_LOSE_TURN;
     } else {
         if (obj == gDude) {
@@ -3314,6 +3401,8 @@ static int _combat_turn(Object* obj, bool a2)
         } else {
             soundContinueAll();
         }
+
+        combat_tb_trace_turn(obj, false, a2);
 
         bool scriptOverrides = false;
         if (obj->sid != -1) {
@@ -3358,6 +3447,7 @@ static int _combat_turn(Object* obj, bool a2)
                 }
 
                 if (_combat_input() == -1) {
+                    combat_tb_trace_turn_end(obj, combat_input_why);
                     gameUiDisable(1);
                     gameMouseSetCursor(MOUSE_CURSOR_WAIT_WATCH);
                     obj->data.critter.combat.damageLastTurn = 0;
@@ -3380,6 +3470,8 @@ static int _combat_turn(Object* obj, bool a2)
 
         // NOTE: Uninline.
         _combat_turn_run();
+
+        combat_tb_trace_turn_end(obj, scriptOverrides ? "script" : (obj == gDude ? combat_input_why : "ai"));
 
         if (obj == gDude) {
             gameUiDisable(1);
@@ -3458,6 +3550,7 @@ void _combat(CombatStartData* csd)
     // combat window / COMBAT_STATE_0x02 / blocking turn loop can't take over and freeze input.
     // Before refusing, the attacker/defender go to combat_rt: a script requesting an attack on the
     // dude is the authoritative hostility signal it uses to aggro genuine enemies.
+    // MODS "Combat" Turn-based: combat_rt_enabled() is false and the original runs below, untouched.
     if (combat_rt_enabled()) {
         // A two-group encounter's team fight (aiTeamCombatInitAtElevation): every critter of both teams
         // gets its foe, as _combat_begin would have given it.
@@ -3475,12 +3568,17 @@ void _combat(CombatStartData* csd)
         || (csd->defender == nullptr || csd->defender->elevation == gElevation)) {
         bool wasInCombat = (gCombatState & 0x01) != 0;
 
+        combat_tb_round = 1;
+
         _combat_begin(nullptr);
 
         int curIndex;
 
         // If we loaded a save in combat, we need to force dude turn and then continue with the next combatant.
         if (wasInCombat) {
+            if (combat_rt_turn_based()) {
+                trace_event(TRACE_COMBAT, "tb-begin", "resume=1 com=%d noncom=%d total=%d", _list_com, _list_noncom, _list_total);
+            }
             if (_combat_turn(gDude, true) == -1) {
                 curIndex = -1;
             } else {
@@ -3504,11 +3602,23 @@ void _combat(CombatStartData* csd)
                 attacker = nullptr;
             }
             _combat_sequence_init(attacker, defender);
+
+            // [COMBAT/tb-begin] (MODS "Combat" Turn-based): who opened the fight on whom, and who is in it.
+            if (combat_rt_turn_based()) {
+                trace_event(TRACE_COMBAT, "tb-begin", "resume=0 atk=%d atkPid=%d def=%d defPid=%d com=%d noncom=%d total=%d first=%d",
+                    attacker != nullptr ? attacker->id : -1, attacker != nullptr ? attacker->pid : -1,
+                    defender != nullptr ? defender->id : -1, defender != nullptr ? defender->pid : -1,
+                    _list_com, _list_noncom, _list_total, _list_com > 0 ? _combat_list[0]->pid : -1);
+            }
+
             _gcsd = csd;
             curIndex = 0;
         }
 
+        bool tbRoundDone = false; // the loop below ended on _combat_should_end, not on a break (trace only)
         do {
+            tbRoundDone = false;
+
             if (curIndex == -1) {
                 break;
             }
@@ -3534,7 +3644,31 @@ void _combat(CombatStartData* csd)
             _combat_sequence();
             curIndex = 0;
             _combatNumTurns += 1;
+            combat_tb_round++;
+            tbRoundDone = true;
         } while (!_combat_should_end());
+
+        // [COMBAT/tb-end]: why the original fight is over -- read before the bookkeeping below resets it.
+        if (combat_rt_turn_based()) {
+            const char* why;
+            if (tbRoundDone) {
+                why = "should-end";
+            } else if (_combat_end_due_to_load) {
+                why = "load";
+            } else if ((gDude->data.critter.combat.results & DAM_DEAD) != 0) {
+                why = "dude-dead";
+            } else if (_combat_ending_guy != nullptr) {
+                why = "knocked-out";
+            } else if (_combat_elev != gDude->elevation) {
+                why = "elevation";
+            } else if (_game_user_wants_to_quit != 0) {
+                why = "quit";
+            } else {
+                why = combat_input_why; // the dude's own turn ended it: END COMBAT, a map exit
+            }
+            trace_event(TRACE_COMBAT, "tb-end", "why=%s rounds=%d com=%d hp=%d exps=%d", why,
+                tbRoundDone ? combat_tb_round - 1 : combat_tb_round, _list_com, gDude->data.critter.hp, _combat_exps);
+        }
 
         if (_combat_end_due_to_load) {
             gameUiEnable();
@@ -3590,6 +3724,11 @@ int _combat_attack(Object* attacker, Object* defender, int hitMode, int hitLocat
     debugPrint("computing attack...\n");
 
     if (attackCompute(&_main_ctd) == -1) {
+        if (combat_rt_turn_based()) {
+            trace_event(TRACE_COMBAT, "tb-attack", "who=%s id=%d pid=%d ->id=%d ->pid=%d hm=%d rc=-1 why=compute ap=%d",
+                attacker == gDude ? "DUDE" : "NPC", attacker->id, attacker->pid, defender != nullptr ? defender->id : -1,
+                defender != nullptr ? defender->pid : -1, hitMode, attacker->data.critter.combat.ap);
+        }
         return -1;
     }
 
@@ -3638,6 +3777,11 @@ int _combat_attack(Object* attacker, Object* defender, int hitMode, int hitLocat
     debugPrint("sequencing attack...\n");
 
     if (_action_attack(&_main_ctd) == -1) {
+        if (combat_rt_turn_based()) {
+            trace_event(TRACE_COMBAT, "tb-attack", "who=%s id=%d pid=%d ->id=%d ->pid=%d hm=%d rc=-1 why=anim ap=%d",
+                attacker == gDude ? "DUDE" : "NPC", attacker->id, attacker->pid, defender->id, defender->pid,
+                _main_ctd.hitMode, attacker->data.critter.combat.ap);
+        }
         return -1;
     }
 
@@ -3645,6 +3789,17 @@ int _combat_attack(Object* attacker, Object* defender, int hitMode, int hitLocat
         attacker->data.critter.combat.ap = 0;
     } else {
         attacker->data.critter.combat.ap -= actionPoints;
+    }
+
+    // [COMBAT/tb-attack] (MODS "Combat" Turn-based): the original's attack, priced and rolled -- the damage
+    // lands at its commit (_combat_anim_finished), traced there as [COMBAT/hit]. The roll's hit and critical
+    // sit in the ATTACKER's flags (attackCompute), the defender's hold what the hit does to him.
+    if (combat_rt_turn_based()) {
+        trace_event(TRACE_COMBAT, "tb-attack", "who=%s id=%d pid=%d ->id=%d ->pid=%d weapon=%d hm=%d loc=%d hit=%d crit=%d dmg=%d ap=%d left=%d rc=0",
+            attacker == gDude ? "DUDE" : "NPC", attacker->id, attacker->pid, defender->id, defender->pid,
+            _main_ctd.weapon != nullptr ? _main_ctd.weapon->pid : -1, _main_ctd.hitMode, _main_ctd.defenderHitLocation,
+            (_main_ctd.attackerFlags & DAM_HIT) != 0 ? 1 : 0, (_main_ctd.attackerFlags & DAM_CRITICAL) != 0 ? 1 : 0,
+            _main_ctd.defenderDamage, actionPoints, attacker->data.critter.combat.ap);
     }
 
     if (attacker == gDude) {
@@ -3927,8 +4082,9 @@ static int attackCompute(Attack* attack)
     int range = weaponGetRange(attack->attacker, attack->hitMode);
     int distance = objectGetDistanceBetween(attack->attacker, attack->defender);
 
-    // A throw as far as it goes (combat_forced_throw_tile): out of range is the point of it.
-    bool forcedThrow = combat_forced_throw_tile >= 0
+    // A throw as far as it goes (combat_forced_throw_tile): out of range is the point of it. Realtime's
+    // (rt_do_attack sets it); in Turn-based an out-of-range throw is refused, as in the original.
+    bool forcedThrow = combat_forced_throw_tile >= 0 && combat_rt_enabled()
         && weaponGetAttackTypeForHitMode(attack->weapon, attack->hitMode) == ATTACK_TYPE_THROW;
 
     if (range < distance && !forcedThrow) {

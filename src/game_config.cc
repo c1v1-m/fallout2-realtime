@@ -5,12 +5,183 @@
 #include <string.h>
 
 #include "db.h"
+#include "dictionary.h"
 #include "main.h"
+#include "memory.h"
 #include "platform_compat.h"
+
+#include "rt/game/game_trace.h"
 
 namespace fallout {
 
 static void gameConfigResolvePath(const char* section, const char* key);
+
+// ⚠️ A COMMAND-LINE VALUE ([section]key=value) IS FOR THIS RUN ONLY (Fallout 1 Realtime 2026-11-24, ported
+// 2026-11-26). A self-played test sets MODS "Combat" Turn-based that way (run.js `cfg` lines and --cfg), and
+// every save writes the WHOLE config: the first MODS close, fire-mode cycle, aimed-part bind or Preferences
+// close would have made the test's value the folder's setting for every later run -- and the same for a player
+// who launched with one. So each override is remembered with the value it hid, and a save writes that value in
+// its place -- unless the game has changed the key since (then it is a choice made in the game, and it is kept).
+#define GAME_CONFIG_MAX_OVERRIDES 32
+
+typedef struct GameConfigOverride {
+    char section[64];
+    char key[64];
+    char value[260]; // as the command line set it (read back from the config)
+    char hidden[260]; // what it replaced
+    bool hadHidden; // false: the key did not exist before the command line added it
+} GameConfigOverride;
+
+static GameConfigOverride gGameConfigOverrides[GAME_CONFIG_MAX_OVERRIDES];
+static int gGameConfigOverrideCount = 0;
+
+// Finds every [section]key=value argument the way configParseCommandLineArguments reads them, and records what
+// the config holds for that key before the override lands.
+static void gameConfigNoteOverrides(int argc, char** argv)
+{
+    gGameConfigOverrideCount = 0;
+    for (int arg = 0; arg < argc && gGameConfigOverrideCount < GAME_CONFIG_MAX_OVERRIDES; arg++) {
+        const char* open = strchr(argv[arg], '[');
+        if (open == nullptr) {
+            continue;
+        }
+        const char* close = strchr(open + 1, ']');
+        const char* equals = close != nullptr ? strchr(close + 1, '=') : nullptr;
+        if (close == nullptr || equals == nullptr) {
+            continue;
+        }
+
+        GameConfigOverride* o = &(gGameConfigOverrides[gGameConfigOverrideCount]);
+        size_t sectionLen = (size_t)(close - (open + 1));
+        // The key, trimmed as configParseKeyValue trims it.
+        const char* keyStart = close + 1;
+        const char* keyEnd = equals;
+        while (keyStart < keyEnd && (*keyStart == ' ' || *keyStart == '\t')) {
+            keyStart++;
+        }
+        while (keyEnd > keyStart && (keyEnd[-1] == ' ' || keyEnd[-1] == '\t')) {
+            keyEnd--;
+        }
+        size_t keyLen = (size_t)(keyEnd - keyStart);
+        if (sectionLen == 0 || sectionLen >= sizeof(o->section) || keyLen == 0 || keyLen >= sizeof(o->key)) {
+            continue;
+        }
+        memcpy(o->section, open + 1, sectionLen);
+        o->section[sectionLen] = '\0';
+        memcpy(o->key, keyStart, keyLen);
+        o->key[keyLen] = '\0';
+
+        char* hidden = nullptr;
+        o->hadHidden = configGetString(&gGameConfig, o->section, o->key, &hidden) && hidden != nullptr;
+        snprintf(o->hidden, sizeof(o->hidden), "%s", o->hadHidden ? hidden : "");
+        o->value[0] = '\0';
+        gGameConfigOverrideCount++;
+    }
+}
+
+// After configParseCommandLineArguments: what each override became.
+static void gameConfigReadOverrides()
+{
+    for (int i = 0; i < gGameConfigOverrideCount; i++) {
+        GameConfigOverride* o = &(gGameConfigOverrides[i]);
+        char* now = nullptr;
+        if (configGetString(&gGameConfig, o->section, o->key, &now) && now != nullptr) {
+            snprintf(o->value, sizeof(o->value), "%s", now);
+        }
+    }
+}
+
+bool gameConfigSetRunOnly(const char* sectionKey, const char* key, const char* value)
+{
+    if (sectionKey == nullptr || key == nullptr || value == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < gGameConfigOverrideCount; i++) {
+        GameConfigOverride* o = &(gGameConfigOverrides[i]);
+        // The config's own key comparison (dictionaryGetIndexByKey): case-blind.
+        if (compat_stricmp(o->section, sectionKey) == 0 && compat_stricmp(o->key, key) == 0) {
+            return false;
+        }
+    }
+    if (gGameConfigOverrideCount >= GAME_CONFIG_MAX_OVERRIDES || strlen(sectionKey) >= sizeof(gGameConfigOverrides[0].section)
+        || strlen(key) >= sizeof(gGameConfigOverrides[0].key)) {
+        return false; // not one the save could hold back: not set at all
+    }
+
+    GameConfigOverride* o = &(gGameConfigOverrides[gGameConfigOverrideCount]);
+    snprintf(o->section, sizeof(o->section), "%s", sectionKey);
+    snprintf(o->key, sizeof(o->key), "%s", key);
+    char* hidden = nullptr;
+    o->hadHidden = configGetString(&gGameConfig, sectionKey, key, &hidden) && hidden != nullptr;
+    snprintf(o->hidden, sizeof(o->hidden), "%s", o->hadHidden ? hidden : "");
+    if (!configSetString(&gGameConfig, sectionKey, key, value)) {
+        return false;
+    }
+    char* now = nullptr;
+    snprintf(o->value, sizeof(o->value), "%s",
+        configGetString(&gGameConfig, sectionKey, key, &now) && now != nullptr ? now : value);
+    gGameConfigOverrideCount++;
+    return true;
+}
+
+// Removes a key the command line added (there was nothing for it to hide).
+static void gameConfigRemoveKey(const char* sectionKey, const char* key)
+{
+    int sectionIndex = dictionaryGetIndexByKey(&gGameConfig, sectionKey);
+    if (sectionIndex == -1) {
+        return;
+    }
+    ConfigSection* section = (ConfigSection*)gGameConfig.entries[sectionIndex].value;
+    int index = dictionaryGetIndexByKey(section, key);
+    if (index == -1) {
+        return;
+    }
+    char** value = (char**)section->entries[index].value;
+    internal_free(*value);
+    *value = nullptr;
+    dictionaryRemoveValue(section, key);
+}
+
+// The write itself, with every override still in force swapped for what it hid and put back after.
+static bool gameConfigWriteWithoutOverrides()
+{
+    bool swapped[GAME_CONFIG_MAX_OVERRIDES];
+    for (int i = 0; i < gGameConfigOverrideCount; i++) {
+        GameConfigOverride* o = &(gGameConfigOverrides[i]);
+        char* now = nullptr;
+        swapped[i] = configGetString(&gGameConfig, o->section, o->key, &now) && now != nullptr
+            && strcmp(now, o->value) == 0;
+        if (!swapped[i]) {
+            continue;
+        }
+        if (o->hadHidden) {
+            configSetString(&gGameConfig, o->section, o->key, o->hidden);
+        } else {
+            gameConfigRemoveKey(o->section, o->key);
+        }
+    }
+
+    bool ok = configWrite(&gGameConfig, gGameConfigFilePath, false);
+
+    // What stayed out of the file, for a test to see (a Turn-based run's realtime_combat=0): one
+    // key:run=<this run's value>:file=<what the file got, - for no line> per override.
+    char held[256];
+    held[0] = '\0';
+    for (int i = 0; i < gGameConfigOverrideCount; i++) {
+        if (swapped[i]) {
+            GameConfigOverride* o = &(gGameConfigOverrides[i]);
+            configSetString(&gGameConfig, o->section, o->key, o->value);
+            size_t len = strlen(held);
+            snprintf(held + len, sizeof(held) - len, "%s%s:run=%s:file=%s", len != 0 ? " " : "", o->key, o->value,
+                o->hadHidden ? o->hidden : "-");
+        }
+    }
+    if (held[0] != '\0') {
+        trace_event(TRACE_FLOW, "cfg-save", "held %s", held);
+    }
+
+    return ok;
+}
 
 // A flag indicating if [gGameConfig] was initialized.
 //
@@ -121,6 +292,7 @@ bool gameConfigInit(bool isMapper, int argc, char** argv)
     configSetDouble(&gGameConfig, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_MEDIC_HP_FRACTION_KEY, 0.5);
     configSetInt(&gGameConfig, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_MEDIC_ALLY_TILES_KEY, 3);
     configSetDouble(&gGameConfig, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_MEDIC_COOLDOWN_KEY, 6.0);
+    configSetInt(&gGameConfig, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_REALTIME_COMBAT_KEY, 1); // MODS "Combat": Realtime
 #ifdef FALLOUT_RELEASE
     // The public build records nothing unless asked (trace_log=1 in fallout2.cfg, for a bug report).
     configSetInt(&gGameConfig, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_TRACE_LOG_KEY, 0);
@@ -224,8 +396,10 @@ bool gameConfigInit(bool isMapper, int argc, char** argv)
     configRead(&gGameConfig, gGameConfigFilePath, false);
 
     // Add key-values from command line, which overrides both defaults and
-    // whatever was loaded from `fallout2.cfg`.
+    // whatever was loaded from `fallout2.cfg`. For this run only (gameConfigWriteWithoutOverrides).
+    gameConfigNoteOverrides(argc, argv);
     configParseCommandLineArguments(&gGameConfig, argc, argv);
+    gameConfigReadOverrides();
 
     // CE: Normalize and resolve asset bundle paths.
     gameConfigResolvePath(GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_MASTER_DAT_KEY);
@@ -250,7 +424,7 @@ bool gameConfigSave()
         return false;
     }
 
-    if (!configWrite(&gGameConfig, gGameConfigFilePath, false)) {
+    if (!gameConfigWriteWithoutOverrides()) {
         return false;
     }
 
@@ -269,7 +443,7 @@ bool gameConfigExit(bool shouldSave)
     bool result = true;
 
     if (shouldSave) {
-        if (!configWrite(&gGameConfig, gGameConfigFilePath, false)) {
+        if (!gameConfigWriteWithoutOverrides()) {
             result = false;
         }
     }
