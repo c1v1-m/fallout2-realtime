@@ -9,6 +9,7 @@
 #include "object.h"
 #include "party_member.h"
 #include "platform_compat.h"
+#include "rt/game/combat_rt.h"
 #include "skill.h"
 #include "stat.h"
 
@@ -173,6 +174,7 @@ static PerkDescription gPerkDescriptions[PERK_COUNT] = {
     { nullptr, nullptr, 154, -1, 1, -1, 0, -1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0 },
     { nullptr, nullptr, 154, -1, 1, -1, 0, -1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0 },
     { nullptr, nullptr, 64, -1, 1, -1, 0, -1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { nullptr, nullptr, 101, 1, 9, -1, 0, -1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 7, 0 }, // Perfect Dodge, with Dodger's picture
 };
 
 // An array of perk ranks for each party member.
@@ -190,6 +192,10 @@ static int gHereAndNowBonusExperience = 0;
 //
 // 0x6642D4
 static MessageList gPerksMessageList;
+
+// Not in perk.msg (it lives in the game's own DAT), so its words are here.
+static char perk_perfect_dodge_name[] = "Perfect Dodge";
+static char perk_perfect_dodge_description[] = "In realtime fights, dodging an attack at the last moment slows time down and gives the dodge's Action Points back.";
 
 // 0x4965A0
 int perksInit()
@@ -225,6 +231,8 @@ int perksInit()
             gPerkDescriptions[perk].description = messageListItem.text;
         }
     }
+    gPerkDescriptions[PERK_PERFECT_DODGE].name = perk_perfect_dodge_name;
+    gPerkDescriptions[PERK_PERFECT_DODGE].description = perk_perfect_dodge_description;
 
     messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_PERK, &gPerksMessageList);
 
@@ -254,7 +262,8 @@ int perksLoad(File* stream)
 {
     for (int index = 0; index < gPartyMemberDescriptionsLength; index++) {
         PerkRankData* ranksData = &(gPartyMemberPerkRanks[index]);
-        for (int perk = 0; perk < PERK_COUNT; perk++) {
+        ranksData->ranks[PERK_PERFECT_DODGE] = 0; // read back by combat_rt's chunk, if the save has it
+        for (int perk = 0; perk < PERK_VANILLA_COUNT; perk++) {
             if (fileReadInt32(stream, &(ranksData->ranks[perk])) == -1) {
                 return -1;
             }
@@ -269,7 +278,7 @@ int perksSave(File* stream)
 {
     for (int index = 0; index < gPartyMemberDescriptionsLength; index++) {
         PerkRankData* ranksData = &(gPartyMemberPerkRanks[index]);
-        for (int perk = 0; perk < PERK_COUNT; perk++) {
+        for (int perk = 0; perk < PERK_VANILLA_COUNT; perk++) {
             if (fileWriteInt32(stream, ranksData->ranks[perk]) == -1) {
                 return -1;
             }
@@ -308,6 +317,12 @@ static bool perkCanAdd(Object* critter, int perk)
     PerkDescription* perkDescription = &(gPerkDescriptions[perk]);
 
     if (perkDescription->maxRank == -1) {
+        return false;
+    }
+
+    // The dude's alone (only he dodges), and nothing to offer where there is no dodge: MODS "Combat" on
+    // Turn-based, or "Dodge" off.
+    if (perk == PERK_PERFECT_DODGE && !(critter == gDude && combat_rt_enabled() && combat_rt_get_dodge())) {
         return false;
     }
 
@@ -493,6 +508,14 @@ int perkRemove(Object* critter, int perk)
     perkRemoveEffect(critter, perk);
 
     return 0;
+}
+
+// The dude's rank put in place as it is, with no requirement asked and no stat changed (a save's Perfect Dodge).
+void perkSetDudeRank(int perk, int rank)
+{
+    if (perkIsValid(perk) && rank >= 0 && gPartyMemberPerkRanks != nullptr) {
+        gPartyMemberPerkRanks[0].ranks[perk] = rank;
+    }
 }
 
 // Returns perks available to pick.

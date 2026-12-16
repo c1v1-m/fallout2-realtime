@@ -46,8 +46,10 @@
 #include "rt/rt_version.h"
 #include "rt/game/autotest.h"
 #include "rt/game/combat_rt.h"
+#include "rt/game/death_rewind.h"
 #include "rt/game/game_trace.h"
 #include "rt/game/gamepad_ui.h"
+#include "rt/game/mods_page.h"
 #include "rt/rt_hooks.h"
 
 namespace fallout {
@@ -120,6 +122,7 @@ int falloutMain(int argc, char** argv)
             mainMenuWindowUnhide(1);
 
             mouseShowCursor();
+            mods_first_start(); // once ever: Vanilla or Mods (his "dva mody", 2026-12-16)
             int mainMenuRc = mainMenuWindowHandleEvents();
             mouseHideCursor();
 
@@ -541,6 +544,10 @@ static void mainLoop()
         // Realtime build: the gamepad overlays that touch windows (wheels, the interact prompt) run
         // here, at a safe point outside the input/mouse hook, to avoid re-entrant windowing.
         gamepad_ui_tick();
+        // MODS "Combat" Turn-based, between fights: the pad's LT / RT / R3. HERE, at the loop's top level and
+        // after the pad's own tick, because an RT on someone opens the original's fight, which runs whole inside
+        // this call -- nothing of a half-done tick may straddle it.
+        combat_rt_tb_world_tick();
 
         scriptsHandleRequests();
 
@@ -614,14 +621,21 @@ static void mainLoop()
         // where the dude is already idle.
         if ((gDude->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0
             && animationIsBusy(gDude) == 0) {
-            endgameSetupDeathEnding(ENDGAME_DEATH_ENDING_REASON_DEATH);
-            _main_show_death_scene = 1;
-            _game_user_wants_to_quit = 2;
+            // MODS "Wild Wasteland": a tenth death is a tape rewound to the save, and the game goes on from there.
+            if (death_rewind_play()) {
+                _game_user_wants_to_quit = 0;
+            } else {
+                endgameSetupDeathEnding(ENDGAME_DEATH_ENDING_REASON_DEATH);
+                _main_show_death_scene = 1;
+                _game_user_wants_to_quit = 2;
+            }
         }
 
         renderPresent();
         sharedFpsLimiter.throttle();
     }
+
+    death_rewind_end_run();
 
     scriptsDisable();
 

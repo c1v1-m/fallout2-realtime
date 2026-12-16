@@ -1,0 +1,45 @@
+# TURN-BASED: THE DRUG WHEEL ON HIS TURN (MODS "Combat" Turn-based, D6, 2026-11-30). A knife raider spawned hostile
+# far south opens an original fight; PE 1 keeps him first. On the dude's turn (AG 6 = 8 AP, 100 of 300 HP, three
+# stimpaks) B held opens the drug wheel, the left stick aims at its top segment (the stimpak) and B let go takes it: a
+# wheel reaches into the pack, so it costs what Fallout 2's own inventory costs in a fight (4 without Quick Pockets),
+# and the stimpak heals at once (the original's, no realtime pool). The stick that aimed the wheel is no walk: still
+# pushed as the wheel closes, it must come back to the middle first -- not a hex is walked or paid. Then the Right hold
+# ends the turn. Pid 16777455 is the raider whose art holds a knife. `screen` = the presented frame.
+#   1 the drug wheel open in the fight, the stimpak aimed
+name tb-pad-wheel
+map DESERT1.MAP
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude curhp 100
+dude item 40 3
+
+spawn 16777455 27100 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 b-hold-wheel
+pad +300 B 1
+axis +600 LY -32000
+screen +500
+pad +300 B 0
+axis +600 LY 0
+wait +300 ready 8000
+note +500 end-turn
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[ACTION/quick-use\] pid=40 hp=\d+->\d+ pool=0 ap=4 cost=4
+expect \[STATE/tb-ap\] ap=4 free=0 turn=DUDE
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=4
+expect-count 1 \[ACTION/quick-use\]
+expect-count 0 \[INPUT/tb-pad\] stick -> walk
+expect-count 0 \[ACTION/tb-step\]
+expect-count 1 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout

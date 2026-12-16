@@ -3,6 +3,8 @@
 #include <assert.h>
 #include <string.h>
 
+#include <vector>
+
 #include <algorithm>
 
 #include "animation.h"
@@ -3750,20 +3752,48 @@ int _obj_save_dude(File* stream)
     return rc;
 }
 
+// The items a critter carries may have scripts of their own, and a script id means something only on the map it was
+// made on: taken to another one it names nothing, or somebody else's script. So the party copy is written without
+// them, and each item gets a new script of its proto's when the critter is put back (2026-12-14).
+static void objectDetachedItemSids(Object* obj, std::vector<int>* saved, size_t* restoreAt)
+{
+    Inventory* inventory = &(obj->data.inventory);
+    for (int index = 0; index < inventory->length; index++) {
+        Object* item = inventory->items[index].item;
+        if (saved == nullptr) {
+            int sid = -1;
+            item->sid = -1;
+            if (_obj_new_sid(item, &sid) != -1) {
+                item->sid = sid;
+            }
+        } else if (restoreAt == nullptr) {
+            saved->push_back(item->sid);
+            item->sid = -1;
+        } else {
+            item->sid = (*saved)[(*restoreAt)++];
+        }
+        objectDetachedItemSids(item, saved, restoreAt);
+    }
+}
+
 // Realtime (Fallout 2 Realtime 2026-11-04): one critter with its inventory out to a stream that is not a
 // map file -- the party backup in SAVE.DAT (party_member.cc, partyMembersBackupWrite). A companion carries
 // OBJECT_NO_SAVE (it travels with the dude), which _obj_save_obj would skip, so the flag is lifted for the
 // call; the script id is written as -1, since a restore makes the companion a script of its own.
 int objectWriteDetached(File* stream, Object* obj)
 {
+    std::vector<int> itemSids;
+    size_t itemAt = 0;
     int savedFlags = obj->flags;
     int savedSid = obj->sid;
 
     obj->flags &= ~OBJECT_NO_SAVE;
     obj->sid = -1;
+    objectDetachedItemSids(obj, &itemSids, nullptr);
 
     int rc = _obj_save_obj(stream, obj);
 
+    objectDetachedItemSids(obj, &itemSids, &itemAt);
     obj->sid = savedSid;
     obj->flags = savedFlags;
 
@@ -3799,6 +3829,7 @@ int objectReadDetached(File* stream, Object** objectPtr, int elevation)
 
     node->obj = obj;
     _obj_insert(node);
+    objectDetachedItemSids(obj, nullptr, nullptr);
 
     *objectPtr = obj;
     return 0;

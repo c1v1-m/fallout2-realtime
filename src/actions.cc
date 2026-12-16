@@ -766,13 +766,15 @@ int _action_attack(Attack* attack)
     // hit reaction are registered at the commit, sized to what actually landed. So a reloading or
     // injecting defender keeps at it, a knocked-down one keeps getting up, and a SHOT or a THROW leaves
     // its target walking until the bullet arrives (fallout1-ce 2026-10-06 / 10-17 / 10-19). A melee
-    // swing still stops its target: it needs it in reach.
+    // swing still stops its target: it needs it in reach -- but not the dude in his own dodge (2026-11-30):
+    // stepping out of that reach is what the dodge is for, and the commit decides what the blow does
+    // (combat_rt.cc rt_dodge_filter).
     int targetAnim = critterGetAnimationForHitMode(attack->attacker, attack->hitMode);
     bool shotLeavesTarget = combat_rt_enabled() && (targetAnim >= ANIM_FIRE_SINGLE || targetAnim == ANIM_THROW_ANIM);
     bool keepDefenderReload = combat_rt_enabled()
         && (shotLeavesTarget
             || combat_rt_is_reloading(attack->defender) || combat_rt_is_injecting(attack->defender)
-            || combat_rt_in_heavy_reaction(attack->defender));
+            || combat_rt_in_heavy_reaction(attack->defender) || combat_rt_dude_dodging(attack->defender));
     if (!keepDefenderReload && reg_anim_clear(attack->defender) == -2) {
         // The defender is in a PRIORITIZED sequence -- almost always its OWN attack swing. Turn-based
         // can't reach here; realtime can, and failing the attack meant "enemies can't hit me while I'm
@@ -796,7 +798,7 @@ int _action_attack(Attack* attack)
         if (combat_rt_enabled()
             && (shotLeavesTarget
                 || combat_rt_is_reloading(attack->extras[index]) || combat_rt_is_injecting(attack->extras[index])
-                || combat_rt_in_heavy_reaction(attack->extras[index]))) {
+                || combat_rt_in_heavy_reaction(attack->extras[index]) || combat_rt_dude_dodging(attack->extras[index]))) {
             continue;
         }
         if (reg_anim_clear(attack->extras[index]) == -2) {
@@ -985,6 +987,18 @@ static ActionFlight action_rt_flights[ACTION_RT_FLIGHT_MAX];
 // The projectiles launched and not yet freed (action_rt_launch_flight adds, action_notify_object_freed
 // drops); the flight record itself is let go at the launch.
 static Object* action_rt_flying[ACTION_RT_FLIGHT_MAX];
+
+Object* action_rt_flying_at(int index)
+{
+    if (index < 0 || index >= ACTION_RT_FLIGHT_MAX) {
+        return NULL;
+    }
+    Object* projectile = action_rt_flying[index];
+    if (projectile == NULL || (projectile->flags & OBJECT_HIDDEN) != 0) {
+        return NULL;
+    }
+    return projectile;
+}
 
 // How many thrown or fired projectiles (a rocket, a plasma ball, a grenade, a spear) are visible in the
 // air right now -- the self-played runs photograph them, as they do the bullet tracers.
@@ -2167,6 +2181,13 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
         }
     }
 
+    // Realtime build: a charge, a trap or a script's blast going off inside the dude's dodge i-frames does not take
+    // him (2026-12-02, his „PROČ NEJDE DOdgenout i výbuch tho?“) -- not its target here, and off its extras below,
+    // before their animations are cleared (his slide's pose would be one of them).
+    if (critter != nullptr && combat_rt_dodge_spares(critter)) {
+        critter = nullptr;
+    }
+
     attackInit(attack, explosion, critter, HIT_MODE_PUNCH, HIT_LOCATION_TORSO);
 
     attack->tile = tile;
@@ -2182,6 +2203,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
     }
 
     _compute_explosion_on_extras(attack, 0, 0, 1);
+    combat_rt_dodge_spare_extras(attack);
 
     for (int index = 0; index < attack->extrasLength; index++) {
         Object* critter = attack->extras[index];

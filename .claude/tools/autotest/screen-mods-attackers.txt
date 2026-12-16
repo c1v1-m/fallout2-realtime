@@ -1,7 +1,7 @@
 # The MODS row "Attackers at once" (2026-11-16): PREFERENCES, X for MODS, then up onto Combat (row 0; MODS opens on
 # Travel speed under it since 2026-11-26) and seven rows from the top (the list wraps): Internal resolution, Screen
 # resolution, Rumble, Blast ring, Name the action, Projectiles, onto it. Shot on 2 (the default), LB, shot on 1, RB back
-# to 2, B out of all three. 29 rows at 480 lines in Fallout 2 now.
+# to 2, B out of all three. 30 rows at 480 lines in Fallout 2 now.
 name screen-mods-attackers-f2
 map DESERT1.MAP
 seed 1
@@ -26,6 +26,8 @@ tap 7300 UP
 tap 7800 UP
 tap 8300 UP
 tap 8800 UP
+tap 9000 UP
+# +1 UP: Preset row above Combat (2026-12-16)
 shot 9600
 tap 10400 LB
 shot 11200
@@ -36,4 +38,8 @@ tap 14200 B
 tap 15400 B
 note 17000 the world should be back
 
+# the row it landed on, and nothing else was changed
+expect \[FLOW/mods-row\] Attackers at once = 1
+expect \[FLOW/mods-row\] Attackers at once = 2
+expect-count 2 \[FLOW/mods-row\]
 expect \[FLOW/autotest\] end why=time .* modal=-1

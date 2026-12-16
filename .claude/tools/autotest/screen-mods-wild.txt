@@ -1,0 +1,36 @@
+# The MODS row "Wild Wasteland", above Dodge: Off as it comes, RB -> On.
+name screen-mods-wild
+map DESERT1.MAP
+seed 1
+duration 18
+dude tile 20100 rot 2
+cfg wild_wasteland 0
+
+open 1000 options
+tap 2200 DOWN
+tap 2700 DOWN
+tap 3200 A
+tap 4600 X
+tap 5200 UP
+tap 5550 UP
+tap 5900 UP
+tap 6250 UP
+tap 6600 UP
+tap 6950 UP
+tap 7300 UP
+tap 7650 UP
+tap 8000 UP
+tap 8350 UP
+tap 8700 UP
+tap 8900 UP
+# +1 UP: Preset row above Combat (2026-12-16)
+tap 9600 RB
+screen 10400
+tap 12000 B
+tap 13200 B
+tap 14400 B
+note 16500 the world should be back
+
+expect \[FLOW/mods-row\] Wild Wasteland = On
+expect-count 1 \[FLOW/mods-row\]
+expect \[FLOW/autotest\] end why=time .* modal=-1

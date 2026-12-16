@@ -17,11 +17,17 @@ You need your own copy of Fallout 2 from [Steam](https://store.steampowered.com/
 
 - Realtime combat. Everyone moves and attacks at the same time, and you can shoot and keep moving.
 - Every shot flies. Bullets leave tracers in a burst. Rockets and plasma you can see coming and step out of, lasers hit at once.
+- Shots are drawn as a soft, see-through blur. Rockets, plasma, laser bolts and thrown items drag a fading blur behind them (MODS **Shot trails**).
+- Aiming (LT) and walking away from the target, the Chosen One backs away facing it, a little slower.
 - Enemies fight smarter. They wait for each other and come round a corner together, cover the door you are holding, shoot from where they can see you, reload out of your sight, jump clear of grenades and step out of your line of fire. They see you only in the open, lose you when you get out of sight and search where they saw you last.
 - At most two enemies attack you at the same time, and two each of your followers. The rest wait their turn.
 - Your stats decide how fast you swing, aim and reload. Agility brings your action points back faster.
 - A stimpack or Healing Powder heals over the next few seconds in a fight, so hits still hurt while it works. Hold the button and you take one after another.
 - Aiming at someone shows how hurt they are each time it gets worse. With the Awareness perk you see their hit points, and red dots on the ground show how far a grenade or rocket will blast.
+- New perk, Perfect Dodge (level 9, Agility 7): dodge an attack at the last moment and time slows down, and the dodge costs nothing.
+- The damage floats up over whoever was hit, in the game's own floating text, white to red by how hard. A critical hit shakes and pulses, and the use icon steps aside so a number is never hidden behind it. It can be switched off in MODS.
+- Wild Wasteland, a joke you can switch on in MODS: every tenth death rewinds like a video tape, back to your last save.
+- In turn-based fights, lines on the ground show how far you can walk and from where you can still attack, and a strip at the top shows who is next.
 - The whole game plays on a gamepad: fighting, looting, barter, dialogue, the world map, the Pip-Boy, character selection, the character screen and your followers' combat settings.
 - With a pad in, the screens show its buttons: the interface bar, the inventory and loot windows, dialogue and barter, the timer on explosives, character selection and the character screen. The action icon carries an A, and arrows on it mark when the D-pad has more to offer.
 - Two quick slots beside the interface bar: LB for a stimpack or any drug or tool, RB for a grenade. Radial menus for skills, weapons, ammo and drugs.
@@ -34,6 +40,7 @@ You need your own copy of Fallout 2 from [Steam](https://store.steampowered.com/
 - On the Steam Deck it starts straight from the Steam library, in Game Mode.
 - Widescreen at the original scale, smooth movement and VSync.
 - A MODS page in the options, where most of this can be switched back toward the original, and where you can speed up travel on foot and on the world map. To open it, pause the game, open Preferences and press X (M on the keyboard).
+- The first time the game starts, it asks how you want to play: **Vanilla**, the original game in real time (dodge and flying shots stay), or **Mods**, with everything this build adds. The **Preset** row at the top of the MODS page switches between the two later.
 
 ## Install
 
@@ -68,7 +75,7 @@ Run the installer again and click **Uninstall**. On the Deck it is `bash install
 | Button | What it does |
 |---|---|
 | Left stick | Walk |
-| Right stick | Look, aim |
+| Right stick | Look, aim, a cursor on your turn in a turn-based fight (A clicks) |
 | D-pad | Next action, scroll |
 | Hold Up | Pip-Boy |
 | Hold Down | Character |
@@ -82,6 +89,7 @@ Run the installer again and click **Uninstall**. On the Deck it is `bash install
 | A | Confirm, action |
 | B | Cancel |
 | B hold | Drugs, items |
+| B + stick | Dodge |
 | X hold | Run |
 | Y | Swap hands |
 | Y hold | Weapons, ammo |

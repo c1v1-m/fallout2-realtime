@@ -1,0 +1,50 @@
+# TURN-BASED: A BODY LOOTED ON HIS TURN, THE LOOT WINDOW'S ARROWS (MODS "Combat" Turn-based, D6, 2026-11-30; review
+# 2026-11-30). A knife raider spawned hostile far south opens an original fight; PE 1 keeps him first. Three dead raiders
+# lie by the dude: two on one tile beside him, the third two tiles off. On his turn A loots the nearest through the use
+# prompt -- the original's loot (_action_loot_container), at the original's 3 AP for opening it in a fight
+# (_check_scenery_ap_cost). In the original's fight the window's arrows are vanilla's: only the bodies on the opened
+# one's tile (the loot pile's 3-tile reach let one paid loot empty every body around for nothing; out of a fight it
+# reaches as ever) -- so RB steps to the other body on that tile (2 of 2), X takes all, B closes it, and the third body
+# is never in it. Then the Right hold ends the turn. Pid 16777455 is the raider whose art holds a knife.
+# `screen` = the presented frame.
+#   1 the loot window on his turn, the strip at 5   2 the other body on the tile (RB)
+name tb-pad-loot
+map DESERT1.MAP
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+
+spawn 16777455 20101 rot 5 wield 8 item 41 25 item 40 1 dead
+spawn 16777455 20101 rot 5 wield 4 item 41 10 dead
+spawn 16777455 20102 rot 5 item 40 2 dead
+spawn 16777455 27100 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 a-loot
+tap +300 A
+screen +2000
+tap +600 RB
+screen +1200
+tap +600 X
+tap +800 B
+wait +300 ready 8000
+note +300 end-turn
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[ACTION/loot-open\] .*bodies=2
+expect \[STATE/tb-ap\] ap=5 free=0 turn=DUDE
+expect \[ACTION/loot-body\] .*index=2 of=2
+expect-not \[ACTION/loot-body\] .*of=3
+expect \[ACTION/loot-take-all\]
+expect \[INPUT/tb-pad\] Right-hold -> end-
+expect-count 2 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[FLOW/intent\]

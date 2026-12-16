@@ -1,0 +1,46 @@
+# TURN-BASED: THE DOOR-LOCK PROMPT ON HIS TURN (MODS "Combat" Turn-based, D6, Fallout 2's own pad feature, 2026-11-30;
+# the fight version of play/m-temple-door-refused; review 2026-11-30). The Temple of Trials' cave door (DoorL100, pid
+# 33555366, id 102, tile 11108) is locked when the map is entered and its script answers a use with "The door appears
+# to be locked." A knife raider spawned hostile opens an original fight. On the dude's turn A uses the door -- the
+# original's use, at the original's 3 AP in a fight (_check_scenery_ap_cost) -- and the door refuses. Out of a fight
+# that refusal turns the next A into the pick (his rule from 2026-10-17: a locked door is used first, picked second);
+# in the original's fight it does not, because the original refuses every lock pick there ("You cannot do that in
+# combat."): the door stays on its use, and the next A uses it again, at 3 AP again, as a click on it would. Then the
+# Right hold ends the turn. Pid 16777455 is the raider whose art holds a knife.
+name tb-pad-door
+map ARCAVES.MAP
+mapscript on
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 11307 rot 0
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+
+spawn 16777455 12513 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 a-door
+tap +300 A
+wait +300 ready 8000
+note +500 a-door-again
+tap +300 A
+wait +300 ready 8000
+note +500 end-turn
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+note +3000 end
+
+expect autotest\] start .*combat=tb
+expect-count 2 interact-do\] kind=1 pid=33555366
+expect \[STATE/tb-ap\] ap=5 free=0 turn=DUDE
+expect \[STATE/tb-ap\] ap=2 free=0 turn=DUDE
+expect-count >=2 The door appears to be locked
+expect ip-door-refused\] pid=33555366 id=102
+expect-not ip-show\] pid=33555366 kind=6
+expect-not interact-do\] kind=6
+expect-not You cannot do that in combat
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=2
+expect-not ip-door-opens\]
+expect-not WARN/autotest\] wait-timeout

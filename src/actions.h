@@ -27,6 +27,9 @@ int _action_can_talk_to(Object* a1, Object* a2);
 
 // Realtime: projectiles visible in the air (the self-played runs photograph them).
 int action_rt_flights_in_air();
+// The launched projectile in pool slot index (0 .. ACTION_RT_FLYING_SLOTS-1), or NULL: none, or hidden.
+#define ACTION_RT_FLYING_SLOTS 16
+Object* action_rt_flying_at(int index);
 
 } // namespace fallout
 

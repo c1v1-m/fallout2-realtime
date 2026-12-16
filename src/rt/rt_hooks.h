@@ -47,6 +47,7 @@ bool anim_get_reload_anim();
 void anim_set_reload_anim(bool on);
 void anim_set_reload_timing(Object* critter);
 void anim_set_injection_timing(Object* critter);
+void anim_set_dodge_timing(Object* critter, float seconds);
 void anim_set_start_frame(Object* critter, int frame);
 int register_object_reload(Object* critter);
 bool anim_is_reload_pose(Object* critter);
@@ -58,6 +59,8 @@ void anim_set_speed_scale(float scale);
 void anim_set_move_speed_scale(float scale);
 void anim_set_weapon_swap_stat_factor(float factor);
 int anim_extend_move(Object* obj, int rotation, int count);
+// The walk ends after the step in progress (the queued steps dropped): the Turn-based stick's release.
+int anim_move_truncate(Object* obj);
 int anim_move_pending_steps(Object* obj);
 int anim_move_repoint(Object* obj, const int* rots, int count, int* newDest);
 void anim_move_speed(Object* object, int anim, float* tilesPerSec, float* framesPerSec);
@@ -217,6 +220,7 @@ int tile_debug_ring_get();
 typedef void (*TileOverlayFn)(Rect* rect, int elevation);
 void tile_set_overlay(TileOverlayFn fn);
 void tile_overlay_line(Rect* clip, int x0, int y0, int x1, int y1, int color);
+void tile_overlay_blend(Rect* clip, int x, int y, int rgb, int alpha); // a see-through tracer pixel, alpha 0..256
 
 // --- options.cc, perk.cc, pipboy.cc, scripts.cc -----------------------------------------------------
 bool options_is_open();

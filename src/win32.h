@@ -7,6 +7,9 @@
 
 namespace fallout {
 
+// A self-played run (--autotest): may sit beside another game.
+extern bool GNW95_beside;
+
 #ifdef _WIN32
 extern bool gProgramIsActive;
 extern HANDLE GNW95_mutex;

@@ -324,12 +324,19 @@ target_sources(${EXECUTABLE_NAME} PUBLIC
     "src/rt/game/autotest.h"
     "src/rt/game/combat_rt.cc"
     "src/rt/game/combat_rt.h"
+    "src/rt/game/fight_hud.cc"
+    "src/rt/game/fight_hud.h"
     "src/rt/game/game_trace.cc"
     "src/rt/game/game_trace.h"
     "src/rt/game/gamepad_ui.cc"
     "src/rt/game/gamepad_ui.h"
     "src/rt/game/interact_prompt.cc"
     "src/rt/game/interact_prompt.h"
+    "src/rt/game/death_rewind.cc"
+    "src/rt/game/mods_clip.cc"
+    "src/rt/game/mods_clip.h"
+    "src/rt/game/mods_clip_data.h"
+    "src/rt/game/death_rewind.h"
     "src/rt/game/mods_page.cc"
     "src/rt/game/mods_page.h"
     "src/rt/game/radial_wheel.cc"
@@ -464,6 +471,9 @@ endif()
 
 add_subdirectory("third_party/fpattern")
 target_link_libraries(${EXECUTABLE_NAME} fpattern::fpattern)
+
+add_subdirectory("third_party/brotli")
+target_link_libraries(${EXECUTABLE_NAME} brotli::dec)
 
 if(FALLOUT_VENDORED)
     add_subdirectory("third_party/zlib")

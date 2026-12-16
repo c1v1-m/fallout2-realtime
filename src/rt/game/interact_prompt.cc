@@ -7,6 +7,7 @@
 #include "game/anim.h"
 #include "game/art.h"
 #include "game/combat.h"
+#include "game/fight_hud.h"
 #include "game/combat_rt.h"
 #include "game/critter.h"
 #include "game/game_trace.h"
@@ -650,7 +651,11 @@ static int ip_build_actions(Object* obj, int* out)
     if (def == IP_LOCKPICK) {
         bool door = FID_TYPE(obj->fid) == OBJ_TYPE_SCENERY;
         // Tried AND refused: until the door has answered, a USE on its way is not a refusal (ip_door_refused).
-        bool tried = obj == ip_door_tried && ip_door_refused && get_time() - ip_door_tried_at < IP_DOOR_TRIED_MS;
+        // ⚠️ Never in the original's fight (MODS "Combat" Turn-based, review 2026-11-30): it refuses every lock
+        // pick there (actionUseSkill: "You cannot do that in combat."), so a refused door stays on its use --
+        // the one thing that can still open it there (a code, a password) -- and the pick waits for the fight's end.
+        bool tried = obj == ip_door_tried && ip_door_refused && get_time() - ip_door_tried_at < IP_DOOR_TRIED_MS
+            && !combat_rt_tb_fight();
         if (door && !tried) {
             out[0] = IP_USE; // used first (ip_door_tried); the pick one tap away
             out[n++] = IP_LOCKPICK;
@@ -1813,6 +1818,17 @@ static void ip_show_overlay(Object* obj, int kind)
         y = 0;
     } else if (y + ih > sh) {
         y = sh - ih;
+    }
+
+    // A hit number over the hand: the hand steps aside till the number is gone (2026-12-16, his "cisla jsou za rukou
+    // promptu pro loot a neni cislo videt"). The numbers are painted into the world, the hand is a window over it.
+    Rect mine = { x, y, x + iw - 1, y + ih - 1 };
+    if (fight_hud_number_over(&mine)) {
+        if (ip_win != -1) {
+            trace_event(TRACE_ACTION, "ip-yield-number", "x=%d y=%d", x, y);
+            ip_hide_overlay();
+        }
+        return;
     }
 
     // Recreate the window when the icon or its size changes; otherwise move it to track.

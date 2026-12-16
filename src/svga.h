@@ -44,6 +44,7 @@ int screenGetWidth();
 int screenGetHeight();
 int screenGetVisibleHeight();
 void handleWindowSizeChanged();
+extern void (*svga_frame_hook)();
 void renderPresent();
 
 // Realtime build (ported from fallout1-ce): MODS "VSync" (cfg vsync) -- hand each frame to the display

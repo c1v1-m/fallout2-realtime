@@ -36,6 +36,23 @@ void _combat_update_critter_outline_for_los(Object* critter, bool a2);
 void _combat_over_from_load();
 void _combat_give_exps(int exp_points);
 void _combat_turn_run();
+// Realtime build, MODS "Combat" Turn-based, for the pad and the self-played tests: the dude's input loop is open (his
+// turn, _combat_input) -- `serial` counts those loops, so a test can wait for the next one.
+bool combat_tb_dude_input_open(int* serial);
+// END COMBAT was accepted this turn (combatAttemptEnd set COMBAT_STATE_0x08): the pad's fallback to END TURN asks.
+bool combat_tb_end_pending();
+// The critter is one of the fight's active combatants (_combat_list's first _list_com).
+bool combat_tb_in_fight(Object* critter);
+// The turn-based fight's order from the one on turn now on, the dead left out; how many (the strip, fight_hud.cc).
+int combat_tb_order(Object** out, int max);
+// The first foe in the fight who will not stop by combatAttemptEnd's own test (_combatai_want_to_stop), nullptr when
+// END COMBAT gets past every one (the pad's Hold Right: END TURN, else END COMBAT). Runs no script, but pumps
+// _process_bk as that test does: not from the pad's mouse hook.
+Object* combat_tb_foe_fighting_on();
+// The pad's R3: one called shot at `target` through the original called-shot window (opening on `initialLocation`),
+// at the aimed price, whatever mode the weapon slot shows; out of a fight it opens one, and the opening attack is the
+// called shot. Returns the location attacked, -2 for a fight opened, -1 when nothing was done (refused, cancelled).
+int combat_tb_called_shot(Object* target, int initialLocation);
 void _combat(CombatStartData* csd);
 void attackInit(Attack* attack, Object* attacker, Object* defender, int hitMode, int hitLocation);
 int _combat_attack(Object* attacker, Object* defender, int hitMode, int hitLocation);

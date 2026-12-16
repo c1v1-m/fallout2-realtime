@@ -1,0 +1,48 @@
+# TURN-BASED: THE BOMB'S SET TIMER WINDOW ON HIS TURN (MODS "Combat" Turn-based, D6, Fallout 2's own pad feature,
+# 2026-11-30). A knife raider spawned hostile far south opens an original fight; PE 1 keeps him first. On the dude's
+# turn RB takes the RB slot's plastic explosive (bound in the slot): a drug or a tool from a quick slot is the original's
+# use from the hand there, 2 AP. Its SET TIMER window opens with the pad's marks (A DONE, B CANCEL, X PLACE, the D-pad
+# +-10 s), A = DONE arms it and -- Fallout 2's Use from the hand -- puts it on the ground, with no second price. The
+# window owns its buttons as in realtime: the A that pressed DONE is spent, nothing leaks into the world. Then the
+# Right hold ends the turn. Pid 16777455 is the raider whose art holds a knife. `screen` = the presented frame.
+#   1 the timer window in the fight, its pad marks, the strip still at 8 (the use is paid on DONE)
+name tb-pad-explosive
+map DESERT1.MAP
+seed 1
+duration 40
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude skill traps 150
+dude item 85 2
+dude quickslot rb 85
+
+spawn 16777455 27100 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+note +100 rb-plastic
+tap +300 RB
+screen +1500
+tap +600 A
+wait +300 ready 8000
+note +300 end-turn
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[FLOW/timer-window\] open pid=85 .*pad=1
+expect \[FLOW/timer-window\] close key=DONE by=pad
+# the original's use from the hand: 2 AP, and the armed plastic (pid 209) on the ground
+expect \[ACTION/quick-use-item\] pid=85 rc=2 cost=2 ap=6
+expect \[ACTION/explosive-place-start\] pid=209
+expect \[ACTION/explosive-placed\] pid=209
+expect \[STATE/tb-ap\] ap=6 free=0 turn=DUDE
+expect \[INPUT/tb-pad\] Right-hold -> end-
+expect-count 1 \[FLOW/timer-window\] open
+expect-count 1 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout
+expect-not \[FLOW/intent\]

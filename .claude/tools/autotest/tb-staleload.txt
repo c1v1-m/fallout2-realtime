@@ -1,0 +1,103 @@
+# TURN-BASED AFTER A LOAD IN A REALTIME FIGHT (MODS "Combat", review 2026-11-30). A load while isInCombat() is true runs
+# _combat_over_from_load, whose _combat_end_due_to_load is a message to the original fight loop the load interrupts.
+# In Realtime no such loop runs (the realtime warm bit is what makes isInCombat() true there), so the flag used to stay
+# set -- and after MODS "Combat" -> Turn-based and a load in the SAME session, the first original fight ended the dude's
+# first turn at once (why=load) and _combat() left through its load branch: no _combat_over, the game "in combat" with
+# no loop, the stick dead. Now the flag is set only while _combat()'s loop runs (GameMode kCombat) -- and vanilla's
+# own case, a load on his turn inside the original's fight, still ends that one fight (why=load).
+# The run starts in Turn-based (cfg line) and switches through MODS twice: to Realtime and back, so the MODS closes
+# never write Turn-based into fallout2.cfg (the second close holds the run's own value out: [FLOW/cfg-save] held).
+#   1 START held: a quick save out of any fight (SLOT01)   2 MODS -> Realtime, F7 + Enter: the load puts it in force
+#   3 the raider turns on him: a REALTIME fight, and F7 loads in the middle of it   4 MODS -> Turn-based, F7
+#   5 the raider turns on him again: the original's fight -- his first turn is his to play, the Right hold ends it,
+#     and round 2 comes   6 F7 on his round-2 turn: the load ends that fight   7 a new fight, whole again
+# ⚠️ Writes build/Release/data/SAVEGAME/SLOT01 (the quick save) and fallout2.cfg (the MODS closes): run it only through
+# scratchpad f2tb/fixlist.sh, which puts both back byte for byte.
+name tb-staleload
+map DESERT1.MAP
+seed 1
+duration 95
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat PE 1
+dude hp 600
+dude armor 2
+spawn 16777454 20700 rot 5 wield 8 item 29 4
+
+note 1000 save
+pad 1500 START 1
+pad 2500 START 0
+# MODS "Combat" -> Realtime: the pause menu, PREFERENCES, X MODS (opens on Travel speed), UP onto Combat, LB, B B B
+open 4000 options
+tap 5200 DOWN
+tap 5700 DOWN
+tap 6200 A
+tap 7600 X
+tap 8400 UP
+tap 9000 LB
+tap 10000 B
+tap 11200 B
+tap 12400 B
+# F7: the first quick load opens the slot list on slot 1, Enter loads it
+key 14000 321
+key 15000 13
+note 17000 loaded-realtime
+hostile 18000 16777454
+wait +0 combat 8000
+note +1500 load-in-the-realtime-fight
+key +100 321
+note +3000 loaded-again
+# MODS "Combat" -> Turn-based, the same way; F7 loads straight away now
+open +500 options
+tap +1200 DOWN
+tap +500 DOWN
+tap +500 A
+tap +1400 X
+tap +800 UP
+tap +600 LB
+tap +1000 B
+tap +1200 B
+tap +1200 B
+key +1600 321
+note +2500 loaded-turn-based
+hostile +500 16777454
+wait +0 turn 20000
+note +500 his-first-turn
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 turn 20000
+# vanilla's own case: F7 on his turn INSIDE the original's fight -- its loop is on the stack, is told, and ends the fight
+# the load replaced; the next fight is a whole one again
+note +500 load-in-the-turn-based-fight
+key +300 321
+note +3000 loaded-out-of-it
+hostile +500 16777454
+wait +0 turn 20000
+note +500 his-turn-in-the-next-fight
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 turn 20000
+note +1000 end
+
+expect autotest\] start combat=tb
+expect save-slot\] slot=1 desc=Quick Save rc=0
+expect \[FLOW/mods-set\] row=combat value=realtime
+# the MODS close switches at once now, out of a fight (2026-12-02); the loads after it keep the mode
+expect \[FLOW/combat-mode\] mode=realtime was=turn-based why=switch
+expect \[FLOW/combat-enter\]
+# the load in the realtime fight: no original loop to tell, so no flag left behind
+expect combat-over-load\] loop=0
+expect \[FLOW/combat-mode\] mode=realtime was=realtime why=reset
+expect \[FLOW/mods-set\] row=combat value=turn-based
+expect \[FLOW/cfg-save\] held realtime_combat:run=0:file=1
+expect \[FLOW/combat-mode\] mode=turn-based was=realtime why=switch
+expect-count 2 \[COMBAT/tb-begin\] resume=0
+expect-count 2 \[INPUT/tb-pad\] Right-hold -> end-turn
+expect-count 2 \[COMBAT/tb-turn-end\] round=1 who=DUDE .*why=space
+expect-count 2 \[COMBAT/tb-turn\] round=2 who=DUDE
+# the load in the original's fight: its loop is told, and only that one fight ends on it
+expect combat-over-load\] loop=1
+expect-count 1 \[COMBAT/tb-turn-end\] .*why=load
+expect-count 1 \[COMBAT/tb-end\] why=load
+expect-not WARN/autotest\] wait-timeout
+expect-not load-handler-failed

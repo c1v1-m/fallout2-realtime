@@ -1,0 +1,65 @@
+# IN A TURN-BASED FIGHT THERE IS NO DODGE (2026-12-14, both modes in one build): the original has none, so on his turn B is
+# the cancel and the drugs whatever the left stick does. The stick goes right on the raider's turn (PE 1 keeps it first) and
+# stays there into his own: a push from before his turn walks nobody, so anything B did would show in his 8 AP (AG 6). B
+# tapped with the stick pushed: nothing -- no dodge, no walk, no AP. B held with the stick pushed: the drug wheel, as ever;
+# the stick back to the middle, up onto the stimpak, B let go: the pack's 4 AP come off a whole 8. The keyboard's D does
+# nothing here either. Then the stick pushed anew and B tapped in the middle of it: he walks at 1 AP a hex, B or no B, and
+# the Right hold ends the turn. Pid 16777455 is the raider whose art holds a knife. `screen` = the presented frame.
+#   1 after B + stick: 8 bulbs, the dude where he was   2 the drug wheel, the stick still pushed   3 the stimpak aimed
+name tb-dodge-fight
+map DESERT1.MAP
+seed 1
+duration 24
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude curhp 100
+dude item 40 3
+
+spawn 16777455 27100 rot 5 wield 4 hostile
+
+wait 0 enemy 10000
+axis +100 LX 32767
+wait +0 turn 30000
+note +300 b-tap-stick-pushed
+tap +200 B
+screen +600
+note +100 b-hold-stick-pushed
+pad +200 B 1
+screen +600
+axis +200 LX 0
+axis +200 LY -32000
+screen +500
+pad +300 B 0
+axis +600 LY 0
+wait +300 ready 8000
+note +200 keyboard-d
+sdlkey +100 D 1
+sdlkey +150 D 0
+note +500 stick-anew-and-b
+axis +200 LX 32767
+tap +60 B
+axis +300 LX 0
+wait +300 ready 8000
+pad +500 RIGHT 1
+pad +600 RIGHT 0
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start .*combat=tb
+expect \[INPUT/tb-pad\] turn -> begin .*ap=8 free=0
+# no dodge on his turn: not asked for, not refused, nothing paid, the dude on his hex
+expect-not \[INPUT/dodge-press\]
+expect-not \[ACTION/dodge
+expect-count 3 autotest\] screen t=\d+ view=\d+ dude=20100
+# B's own job: the wheel's stimpak, 4 AP off the whole 8
+expect \[ACTION/quick-use\] pid=40 hp=100->\d+ pool=0 ap=4 cost=4
+expect-not \[STATE/tb-ap\] ap=[5-7] free=0 turn=DUDE
+# the stick's own job: only the push made on his turn walks, at the original's price
+expect-count 1 \[INPUT/tb-pad\] stick -> walk
+expect \[INPUT/tb-pad\] stick -> walk dir=1 hexes=2 run=0 ap=4
+expect \[ACTION/tb-step\] tile=\d+ cost=1 ap=3 free=0
+expect \[COMBAT/tb-turn-end\] round=1 who=DUDE .*why=space
+expect-not WARN/autotest\] wait-timeout

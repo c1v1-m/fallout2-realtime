@@ -1,5 +1,6 @@
 #include "window_manager.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include <algorithm>
@@ -1381,7 +1382,13 @@ void programWindowSetTitle(const char* title)
 
 #ifdef _WIN32
     if (_GNW95_title_mutex == INVALID_HANDLE_VALUE) {
-        _GNW95_title_mutex = CreateMutexA(nullptr, TRUE, title);
+        char mutexName[300];
+        if (GNW95_beside) {
+            snprintf(mutexName, sizeof(mutexName), "%s-autotest-%lu", title, (unsigned long)GetCurrentProcessId());
+        } else {
+            snprintf(mutexName, sizeof(mutexName), "%s", title);
+        }
+        _GNW95_title_mutex = CreateMutexA(nullptr, TRUE, mutexName);
         if (GetLastError() != ERROR_SUCCESS) {
             _GNW95_already_running = true;
             return;

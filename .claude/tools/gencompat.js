@@ -251,6 +251,9 @@ map_set_elevation mapSetElevation
 dump_screen takeScreenshot
 make_straight_path_func _make_straight_path_func
 tile_num tileFromScreenXY
+combat_whose_turn _combat_whose_turn
+combat_attack_this _combat_attack_this
+critter_compute_ap_from_distance critterGetMovementPointCostAdjustedForCrippledLegs
 `.trim().split('\n').map(l => l.trim().split(/\s+/));
 
 function walk(d, out = []) {

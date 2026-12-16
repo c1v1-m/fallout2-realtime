@@ -2,7 +2,7 @@
 # opens on Travel speed under it since 2026-11-26) and eight rows from the top (the list wraps): Internal resolution,
 # Screen resolution, Rumble, Blast ring, Name the action, Projectiles, Attackers at once, onto it. `screen` = the
 # presented frame. Shots: 1 on "Half turn" (the default), 2 LB -> "Fast", 3 RB RB -> "Turn"; then LB back to Half turn
-# and B out of all three. 29 rows at 480 lines in Fallout 2 now.
+# and B out of all three. 30 rows at 480 lines in Fallout 2 now.
 name screen-mods-bonus-move
 map DESERT1.MAP
 seed 1
@@ -27,6 +27,8 @@ tap 7400 UP
 tap 7800 UP
 tap 8200 UP
 tap 8600 UP
+tap 8800 UP
+# +1 UP: Preset row above Combat (2026-12-16)
 screen 9400
 tap 10000 LB
 screen 10800
@@ -40,4 +42,10 @@ tap 15700 B
 tap 16900 B
 note 19000 the world should be back
 
+# the row it landed on, and nothing else was changed
+expect \[FLOW/mods-row\] Bonus Move = Fast
+expect \[FLOW/mods-row\] Bonus Move = Turn
+expect \[FLOW/mods-row\] Bonus Move = Half turn
+expect-count 4 \[FLOW/mods-row\] Bonus Move =
+expect-count 4 \[FLOW/mods-row\]
 expect \[FLOW/autotest\] end why=time .* modal=-1

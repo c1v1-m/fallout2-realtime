@@ -654,8 +654,15 @@ void handleWindowSizeChanged()
     createRenderer(screenGetWidth(), screenGetHeight());
 }
 
+// Called with every finished picture, before it goes up (the death rewind records from here, game/death_rewind.cc).
+void (*svga_frame_hook)() = nullptr;
+
 void renderPresent()
 {
+    if (svga_frame_hook != nullptr) {
+        svga_frame_hook();
+    }
+
     trace_alive(); // the hang watchdog's pulse (rt/game/game_trace.cc)
 
     SDL_UpdateTexture(gSdlTexture, nullptr, gSdlTextureSurface->pixels, gSdlTextureSurface->pitch);

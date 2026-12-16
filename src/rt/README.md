@@ -30,6 +30,19 @@ tables, its AI packets).
   stick too); `gpui_acquire` prefers the padtest pad (`rt_padtest_controller_index`);
   LT + D-pad squad orders and the LT + A squad command mode (`FALLOUT_RT_GAME == 2`, see "Squad orders" and "Squad
   command" below; the mode's flag exists in both games so the wheels and the hook can stand aside for it).
+  The pad in a Turn-based fight (2026-11-30, Fallout 1's D6 ported): in a Turn-based FIGHT LT + D-pad is the plain
+  D-pad (LT + the Right hold ends his turn with the lock kept; out of a fight the squad's refusal stays);
+  `gpui_pack_cost` is Fallout 2's own inventory price there (4 - 2 x Quick Pockets, `FALLOUT_RT_GAME == 2`); the
+  pump (`gamepad_ui_tb_turn_tick`) also refreshes the spent buttons (`gpui_spent_refresh`, A read through
+  `gpui_button_down`) and keeps the exit wheel's B edge, and `gpui_tb_drop_requests` drops the squad's requests.
+  In a Turn-based fight X reloads at the original's price for the gun in hand (`gpui_reload_price`: the Speed Load's
+  Fast Reload 1, the Solar Scorcher 0, else 2; the charged amount is refunded) and the weapon wheel's UNLOAD -- and a
+  box of a kind the bar's reload would not take (`gpui_bar_reload_pid`) -- cost the inventory's price
+  (`gpui_ammo_price`); realtime keeps its flat 2 (review 2026-11-30; Fallout 1 not yet).
+- `interact_prompt.cc` (MODS "Combat" Turn-based, review 2026-11-30): in the original's fight a refused locked door
+  keeps Use as its A -- the original refuses every lock pick there -- and the pick comes back after the fight. With it
+  `inventory.cc` `loot_collect_bodies`: in the original's fight the loot window's arrows are vanilla's (the bodies on
+  the opened one's tile); the pile's 3-tile reach is for out of fights (Fallout 1's pile still reaches in a fight).
 - `mods_page.cc`: `FALLOUT_RT_GAME` res ini name and `mods_row_visible`.
 - `combat_rt.cc`: `rt_plan_attack` passes the target to `combatai_pick_hit_mode` (F2's AI weighs it);
   the corpse that must stay standing is read off the proto (`CRITTER_FLAT`, `rt_settle_corpse_flat` and
@@ -42,14 +55,21 @@ tables, its AI packets).
   MODS "Combat" Turn-based (2026-11-26, Fallout 1's switch ported): the squad command is realtime's -- `rt_squad_command`
   refuses (`why=turn-based`), `combat_rt_squad_members` is 0 (LT + A stays A), `combat_rt_party_follow_held` is off;
   the save chunk's RTFH, RTFM and RTTF sections are read past in Turn-based (`apply=0`) and RTAP keeps the full pool;
-  `rt_klamath_pasture_tick` sits in `combat_rt_update`'s realtime half.
+  a Turn-based save WRITES RTFH from the original's fight (`rt_fight_collect_tb`: its combatants hit by or attacking
+  the dude's side) and RTTF (`combat_rt_note_team_fight` notes in both modes), so a Realtime load of it brings the
+  fight back (review 2026-11-30; Fallout 1 has no RTFH); `rt_klamath_pasture_tick` sits in `combat_rt_update`'s
+  realtime half. The Turn-based stick (`rt_tb_stick_tick`, the pad's D6) must come back to the middle after aiming a
+  wheel or after a screen with its own loop (the inventory, the pause menu: `gamepad_ui_input_epoch` moved) -- every
+  hex costs AP there; not in Fallout 1 yet.
 - `autotest.cc`: the `worldmap_script_jump` step is `#if FALLOUT_RT_GAME == 1` (F1's world map); two
   scenario keywords fallout1-ce does not have yet: `census` (every critter on every floor, traced at the
   start) and `party` on a spawn (`partyMemberAdd`, a real follower); the `squad` timeline step (F2); the `hostile
   <ms> <pid>` timeline step (a fight that starts when the scenario says) and `script <scripts.lst line>` on a spawn
   (F2: a companion's own party script, attached before `party` so the party id holds). The `cfg` lines go in through
   `gameConfigSetRunOnly` (game_config.cc): held out of every save, and the command line's value wins (run.js's
-  `--cfg`); Fallout 1 takes them from the command line only.
+  `--cfg`); Fallout 1 takes them from the command line only. The start line names the mode FIRST (`start combat=rt|tb
+  scenario=...`): a trace line is cut at 256 characters and a long scenario path took the field with it (Fallout 1 not
+  yet).
 
 **Fallout 1 Realtime's saves (2026-10-24):** `loadsave.cc` `SaveGameSlot` (vanilla's quick save body with no
 boxes, refuses a dead/KO dude), `QuickSaveGame` (START held → SLOT01 "Quick Save"), `AutoSaveLocation`

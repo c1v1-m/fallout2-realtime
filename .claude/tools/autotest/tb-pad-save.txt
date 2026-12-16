@@ -1,0 +1,42 @@
+# TURN-BASED: START HELD SAVES IN THE MIDDLE OF HIS TURN (MODS "Combat" Turn-based, D6, 2026-11-30). A knife raider
+# spawned hostile two rows south opens an original fight; PE 1 keeps him first. On the dude's turn (AG 6 = 8 AP, a 10mm
+# pistol) LT locks the raider and RT fires one shot (5 AP, 3 left); then START held is the quick save, as the original
+# allows a save in its fight: the original's combat block goes into SLOT01 with his turn in it. tb-pad-load loads it
+# back (rt-load-tbsave loads it in Realtime).
+# ⚠️ Overwrites build/Release/data/SAVEGAME/SLOT01 -- scratchpad f2tb/tbpadsave.sh keeps the folder's own and puts
+# it back. Pid 16777455 is the raider whose art holds a knife; without armour the test dude's art cannot hold the
+# pistol.
+name tb-pad-save
+map DESERT1.MAP
+seed 1
+duration 24
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+dude skill small_guns 150
+dude armor 2
+dude wield 8
+dude item 29 24
+
+spawn 16777455 20500 rot 5 wield 4 hostile
+
+wait 0 turn 30000
+axis +200 LT 32767
+axis +600 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+axis +200 LT -32768
+note +300 start-hold-save
+pad +300 START 1
+pad +1000 START 0
+note +3000 saved
+
+expect autotest\] start .*combat=tb
+expect \[COMBAT/tb-attack\] who=DUDE .*->pid=16777455 weapon=8 .*ap=5 left=3 rc=0
+expect save-slot\] slot=1 desc=Quick Save rc=0
+# the fight goes into the realtime chunk too, for a Realtime load (rt-load-tbsave): the raider he shot (a seed) and that
+# went for him (fighting)
+expect \[STATE/fight-save\] map=0 elev=0 n=1 seeds=1 active=1
+expect-not WARN/autotest\] wait-timeout

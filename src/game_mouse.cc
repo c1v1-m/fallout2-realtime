@@ -801,7 +801,11 @@ void gameMouseRefresh()
         // ⚠️ NOT WHILE THE LEFT STICK WALKS HIM, AND NOT ON A CONTROLLER AT ALL (fallout1-ce): the hex is
         // a MOUSE affordance; on a pad the pointer is just wherever the stick last shoved it, and the
         // hex bloomed on the ground for a tile nobody asked about.
-        if (combat_rt_stick_walking() || gamepad_ui_get_controller() != nullptr) {
+        // ...except for the mouse in the original's fight (MODS "Combat" Turn-based, a Steam Deck's trackpad beside
+        // the pad): there the hex's AP number is how a click-walk is priced before it is paid.
+        // ...and for the right stick's cursor there (combat_rt_tb_cursor_on).
+        bool tbMouse = combat_rt_tb_fight() && (gamepad_ui_mouse_in_use() || combat_rt_tb_cursor_on());
+        if (combat_rt_stick_walking() || (gamepad_ui_get_controller() != nullptr && !tbMouse)) {
             Rect tmp;
             if (gameMouseUpdateHexCursorFid(&tmp) == 0) {
                 tileWindowRefreshRect(&tmp, gElevation);
@@ -1019,7 +1023,11 @@ void _gmouse_handle_event(int mouseX, int mouseY, int mouseState)
         }
 
         if (gGameMouseMode == GAME_MOUSE_MODE_CROSSHAIR) {
-            Object* targetObj = gameMouseGetObjectUnderCursor(OBJ_TYPE_CRITTER, false, gElevation);
+            // The cursor of his turn: the one whose chance it shows.
+            Object* targetObj = combat_rt_tb_cursor_target();
+            if (targetObj == nullptr) {
+                targetObj = gameMouseGetObjectUnderCursor(OBJ_TYPE_CRITTER, false, gElevation);
+            }
             if (targetObj == nullptr) {
                 targetObj = gameMouseGetObjectUnderCursor(-1, false, gElevation);
                 if (!objectIsDoor(targetObj)) {
@@ -1247,6 +1255,9 @@ void _gmouse_handle_event(int mouseX, int mouseY, int mouseState)
                     }
 
                     isoEnable();
+                    // The popup is gone: hand the pad back what the flag held off (the dodge, rumble, the D-pad block,
+                    // LT + A). Left set, one hold-click on a door switched them off until an inventory popup cleared it.
+                    gamepad_ui_set_action_popup_active(false);
 
                     _gmouse_3d_hover_test = false;
                     gGameMouseLastX = mouseX;
@@ -2527,8 +2538,11 @@ int gameMouseHandleScrolling(int x, int y, int cursor)
     // ⚠️ THE CAMERA'S OWN CONDITION, NOT THE COMBAT MODE (MODS "Combat", 2026-11-26, as Fallout 1): the
     // follow-cam is the world's and runs in Turn-based too, between fights -- but not inside one
     // (combat_rt_update is frozen for it), and there the original's edge scroll is the only way a mouse
-    // player looks about.
-    if (combat_rt_module_active() && !combat_rt_tb_fight()) {
+    // player looks about. ...unless the pad drives the fight: then the pad's pump runs the follow-cam there too,
+    // and the pointer it glues on a target near the edge would drag the map (combat_rt_follow_cam_on).
+    // The cursor of his turn (combat_rt_tb_cursor_on) scrolls while it is pushed against the edge, and only then.
+    bool atEdge = x <= _scr_size.ulx || x >= _scr_size.lrx || y <= _scr_size.uly || y >= _scr_size.lry;
+    if (!combat_rt_tb_cursor_edge(atEdge) && (combat_rt_tb_cursor_on() || combat_rt_follow_cam_on())) {
         return -1;
     }
 

@@ -1,0 +1,38 @@
+# THE DODGE INTO A WALL (2026-11-30): Klamath downtown, emptied, the dude on the sidewalk along the big brick building;
+# a radscorpion down the street makes it a fight. He dodges WEST, toward the building's corner: the slide crosses one
+# tile and stops at the wall (why=blocked) -- against it, never through it. A second dodge straight into the same wall
+# goes nowhere past his cell's edge. Then he walks off EAST on the stick from where he stands. `screen` = the
+# presented frame:   1 mid-dodge   2 against the wall   3 after the second dodge   4 walking off
+name dodge-wall
+map KLADWTWN.MAP
+seed 1
+duration 9
+cleararea 300
+dude tile 24679 rot 4
+dude stat AG 10
+dude hp 300
+
+spawn 16777221 25077 rot 4 hostile
+
+# west, into the corner
+axis 2000 LX -32767
+tap +40 B
+axis +60 LX 0
+screen +40
+screen +500
+# west again, straight into the wall he stands against
+axis +600 LX -32767
+tap +40 B
+axis +60 LX 0
+screen +500
+# walk off east
+axis +500 LX 32767
+screen +350
+axis +250 LX 0
+note +800 end
+
+# the checks (run.js)
+expect \[ACTION/dodge-end\] n=1 why=blocked moved=1\.[0-9]+ dist=1 tile=24679->24480
+expect \[ACTION/dodge-end\] n=2 why=blocked moved=0\.[0-9]+ dist=0 tile=24480->24480
+expect-not \[ACTION/dodge-end\] .*->24(28|0)
+expect-count 2 \[ACTION/dodge\] n=\d .*cost=3

@@ -23,8 +23,10 @@
 
 #include <SDL.h>
 
+#include "rt/game/combat_rt.h"
 #include "rt/game/game_trace.h"
 #include "rt/game/gamepad_ui.h"
+#include "rt/game/mods_page.h"
 #include "rt/rt_hooks.h"
 
 namespace fallout {
@@ -144,6 +146,31 @@ static void options_tick_cursor(bool* shown, int* lastX, int* lastY, unsigned in
 #define OPTIONS_CONTROLS_PAD 14
 #define OPTIONS_CONTROLS_GAP 12
 
+// One plate: the strip (15 rows around `cy`) back to its bare art first -- X's word changes with every press --
+// then the bar's badge for `face` and the word beside it, centred.
+static void options_draw_pad_plate(int cy, char face, const char* word)
+{
+    int width = _optionsFrmImages[OPTIONS_WINDOW_FRM_BACKGROUND].getWidth();
+    int height = _optionsFrmImages[OPTIONS_WINDOW_FRM_BACKGROUND].getHeight();
+    unsigned char* art = _optionsFrmImages[OPTIONS_WINDOW_FRM_BACKGROUND].getData();
+    if (gOptionsWindowBuffer == nullptr || art == nullptr || cy - 7 < 0 || cy + 7 >= height) {
+        return;
+    }
+    for (int y = cy - 7; y <= cy + 7; y++) {
+        memcpy(gOptionsWindowBuffer + width * y, art + width * y, width);
+    }
+
+    int oldFont = fontGetCurrent();
+    fontSetCurrent(101);
+    int wordWidth = fontGetStringWidth(word) + 1;
+    int x = (width - (17 + wordWidth)) / 2;
+    if (x >= 0) {
+        intface_pad_face(gOptionsWindowBuffer, width, width, height, x + 7, cy, face);
+        fontDrawText(gOptionsWindowBuffer + width * (cy - 3) + x + 17, word, wordWidth, width, _colorTable[18979] | FONT_SHADOW);
+    }
+    fontSetCurrent(oldFont);
+}
+
 // "Y Controls" under DONE: the bar's Y badge, the word in the menu's gold (a resting button's label colour).
 // The strip between the last button and the panel's frame (y 199-213 on opbase.frm, between the corner
 // rivets) is bare art no button repaints. The menu's label font (103) is 16 px tall and that strip 15, so the
@@ -160,16 +187,15 @@ static void options_draw_pad_hint()
         return;
     }
 
-    const char* word = "Controls";
-    int oldFont = fontGetCurrent();
-    fontSetCurrent(101);
-    int wordWidth = fontGetStringWidth(word) + 1;
-    int x = (width - (17 + wordWidth)) / 2;
-    if (x >= 0) {
-        intface_pad_face(gOptionsWindowBuffer, width, width, height, x + 7, cy, 'Y');
-        fontDrawText(gOptionsWindowBuffer + width * (cy - 3) + x + 17, word, wordWidth, width, _colorTable[18979] | FONT_SHADOW);
-    }
-    fontSetCurrent(oldFont);
+    options_draw_pad_plate(cy, 'Y', "Controls");
+
+    // "X Turn-based" (or "X Realtime") in the TOP strip (his "Ano, přidej" 2026-12-02): X switches the combat mode,
+    // and the plate names the mode a press switches TO -- MODS "Combat"'s other value; the game switches as soon as
+    // no fight is on. The panel (164 px) has no room for both plates in the bottom strip; the top one, between the
+    // frame (y 0-1) and the first button (y 17) and the rivets at its corners, is the same bare art.
+    const char* modeWord = combat_rt_get_realtime_pending() != 0 ? "Turn-based" : "Realtime";
+    options_draw_pad_plate(9, 'X', modeWord);
+    trace_event(TRACE_FLOW, "pause-hint", "x=%s y=Controls", modeWord);
 }
 
 // The window: the title, a rule, then button | action rows as the Pip-Boy page lays them out (the actions
@@ -329,6 +355,7 @@ int showOptions()
     bool optnPrevA = false;
     bool optnPrevB = false;
     bool optnPrevY = false;
+    bool optnPrevX = false;
     bool optnCursorShown = true;
     int optnCursorX = 0;
     int optnCursorY = 0;
@@ -360,6 +387,7 @@ int showOptions()
             optnPrevA = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
             optnPrevB = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B) != 0;
             optnPrevY = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_Y) != 0;
+            optnPrevX = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_X) != 0;
             optnPrevUp = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_UP) != 0;
             optnPrevDown = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN) != 0;
         }
@@ -376,6 +404,7 @@ int showOptions()
             bool aNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0;
             bool bNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B) != 0;
             bool yNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_Y) != 0;
+            bool xNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_X) != 0;
 
             // A sub-screen ran its own loop: the button that closed it is still down. Adopt the live
             // state, act on nothing this frame. (Y is DONE on Preferences, so it often comes back held.)
@@ -387,6 +416,7 @@ int showOptions()
                 optnPrevA = aNow;
                 optnPrevB = bNow;
                 optnPrevY = yNow;
+                optnPrevX = xNow;
                 options_gamepad_highlight(optnSel);
                 windowRefresh(gOptionsWindow);
                 gameMouseSetCursor(MOUSE_CURSOR_NONE);
@@ -415,6 +445,14 @@ int showOptions()
                 // frame adopts whatever it was closed with.
                 soundPlayFile("ib1p1xx1");
                 options_show_controls();
+            } else if (xNow && !optnPrevX) {
+                // The combat mode (his "Ano, přidej" 2026-12-02): MODS "Combat"'s other value, the plate turns to
+                // the next one, and the game switches as soon as no fight is on (a press in a fight waits for its
+                // end, with "Turn-based combat." / "Realtime combat." in the box when it happens).
+                soundPlayFile("ib1p1xx1");
+                mods_toggle_combat_mode("pause-x");
+                options_draw_pad_hint();
+                windowRefresh(gOptionsWindow);
             }
 
             optnPrevUp = upNow;
@@ -422,6 +460,7 @@ int showOptions()
             optnPrevA = aNow;
             optnPrevB = bNow;
             optnPrevY = yNow;
+            optnPrevX = xNow;
 
             options_tick_cursor(&optnCursorShown, &optnCursorX, &optnCursorY, &optnCursorMove);
         }

@@ -1,7 +1,7 @@
 # The MODS row "Blast ring" (2026-11-08): the pause menu, PREFERENCES, X for MODS, then up onto Combat (row 0; MODS
 # opens on Travel speed under it since 2026-11-26) and four rows from the top (the list wraps), past Rumble, onto it.
 # Shot on Awareness (the default), LB, shot Off, RB back to Awareness, B out of all three.
-# 29 rows at 480 lines in Fallout 2 now (Language is hidden): every row must still fit, the help band below them.
+# 30 rows at 480 lines in Fallout 2 now (Language is hidden): every row must still fit, the help band below them.
 name screen-mods-blast-f2
 map DESERT1.MAP
 seed 1
@@ -23,6 +23,8 @@ tap 5800 UP
 tap 6300 UP
 tap 6800 UP
 tap 7300 UP
+tap 7500 UP
+# +1 UP: Preset row above Combat (2026-12-16)
 shot 8100
 tap 8900 LB
 shot 9700
@@ -33,4 +35,8 @@ tap 12700 B
 tap 13900 B
 note 15500 the world should be back
 
+# the row it landed on, and nothing else was changed
+expect \[FLOW/mods-row\] Blast ring = Off
+expect \[FLOW/mods-row\] Blast ring = Awareness
+expect-count 2 \[FLOW/mods-row\]
 expect \[FLOW/autotest\] end why=time .* modal=-1

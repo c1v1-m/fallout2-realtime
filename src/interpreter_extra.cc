@@ -840,6 +840,12 @@ static void opMoveTo(Program* program)
             if (tileBlockingEnabled) {
                 tileScrollBlockingEnable();
             }
+
+            // Realtime: put down elsewhere by a script (the Guardian of Forever's spatial), a dodge he was in ends
+            // there -- it would slide on from the new spot.
+            if (newTile != -1 && combat_rt_dude_dodging(object)) {
+                combat_rt_dude_teleported();
+            }
         } else {
             Rect before;
             objectGetRect(object, &before);
@@ -2934,6 +2940,12 @@ static void opCritterAttemptPlacement(Program* program)
     objectSetLocation(critter, 0, elevation, nullptr);
 
     int rc = _obj_attempt_placement(critter, tile, elevation, 1);
+
+    // Realtime: the same as in opMoveTo (Lloyd's grave in Golgotha puts him below with this one first).
+    if (combat_rt_dude_dodging(critter)) {
+        combat_rt_dude_teleported();
+    }
+
     programStackPushInteger(program, rc);
 }
 

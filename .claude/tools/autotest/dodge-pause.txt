@@ -1,0 +1,25 @@
+# THE PAUSE MENU IN THE MIDDLE OF A SLIDE TAKES NO DISTANCE (2026-11-30, the dodge's review). The slide is timed on the
+# realtime clock but moved at most a cell a frame, and the first frame after the menu gets the whole quarter second at
+# once (main.cc caps a long frame there): the dodge ended that frame, short (moved=1.29, one hex). It slides on now
+# until its two hexes are covered. START 60 ms into the slide, the menu up 1.7 s, START closes it.
+name dodge-pause
+map DESERT1.MAP
+seed 1
+duration 9
+dude tile 20100 rot 2
+dude stat AG 8
+dude hp 300
+
+spawn 16777455 23300 rot 5 wield 4 hostile
+
+axis 2000 LX 32767
+tap +40 B
+tap +20 START 40
+axis +20 LX 0
+tap 3800 START
+note +1500 end
+
+# the checks (run.js)
+expect \[FLOW/autotest\] modal win=.*options=1
+expect \[ACTION/dodge\] n=1 .*cost=3
+expect \[ACTION/dodge-end\] n=1 why=done moved=2\.00 dist=2

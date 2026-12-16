@@ -68,6 +68,7 @@
 
 // Realtime / controller (fallout1-ce's loadsave.cc changes, ported).
 #include "rt/game/combat_rt.h"
+#include "rt/game/death_rewind.h"
 #include "rt/game/game_trace.h"
 #include "rt/game/gamepad_ui.h"
 #include "rt/rt_hooks.h"
@@ -2619,6 +2620,7 @@ static int lsgPerformSaveGameBody()
 
     snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
     MapDirErase(_gmpath, "BAK");
+    death_rewind_checkpoint(_slot_cursor, "save");
 
     gLoadSaveMessageListItem.num = 140;
     if (messageListGetItem(&gLoadSaveMessageList, &gLoadSaveMessageListItem)) {
@@ -2729,6 +2731,7 @@ static int lsgLoadGameInSlot(int slot)
 
     _loadingGame = false;
     ls_just_loaded = true;
+    death_rewind_checkpoint(_slot_cursor, "load"); // the tape of a tenth death starts here
 
     // SFALL: Start global scripts.
     sfall_gl_scr_exec_start_proc();

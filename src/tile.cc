@@ -1121,6 +1121,24 @@ void tile_overlay_line(Rect* clip, int x0, int y0, int x1, int y1, int color)
     }
 }
 
+// One pixel of a 15-bit colour laid over what is already there, alpha 0..256 (256 = solid): the see-through
+// tracer (2026-12-16). The palette's nearest colour to the mix.
+void tile_overlay_blend(Rect* clip, int x, int y, int rgb, int alpha)
+{
+    if (x < clip->left || x > clip->right || y < clip->top || y > clip->bottom || alpha <= 0) {
+        return;
+    }
+    if (alpha > 256) {
+        alpha = 256;
+    }
+    unsigned char* p = &gTileWindowBuffer[y * gTileWindowPitch + x];
+    int bg = Color2RGB(*p);
+    int r = (((bg >> 10) & 31) * (256 - alpha) + ((rgb >> 10) & 31) * alpha) >> 8;
+    int g = (((bg >> 5) & 31) * (256 - alpha) + ((rgb >> 5) & 31) * alpha) >> 8;
+    int b = ((bg & 31) * (256 - alpha) + (rgb & 31) * alpha) >> 8;
+    *p = _colorTable[(r << 10) | (g << 5) | b];
+}
+
 // 0x4B1554
 static void tileRefreshMapper(Rect* rect, int elevation)
 {

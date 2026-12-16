@@ -112,6 +112,7 @@ extern const int rt_off_tile[2][6];
 #define combat_state gCombatState
 #define gcsd _gcsd
 #define combat_exps _combat_exps
+#define combat_free_move _combat_free_move
 // F1's "the game window has the focus" (plib/gnw/winmain.h). Both go false on SDL's FOCUS_LOST, and neither does
 // in a self-played run (input.cc ignores the event there).
 #define GNW95_isActive gProgramIsActive
@@ -137,6 +138,8 @@ static inline bool isPartyMember(Object* object) { return objectIsPartyMember(ob
 #define text_to_buf fontDrawText
 #define text_width fontGetStringWidth
 #define text_height fontGetLineHeight
+#define text_char_width fontGetCharacterWidth
+#define text_spacing fontGetLetterSpacing
 #define debug_printf debugPrint
 
 // --- Functions whose shape changed (not a plain forward) ------------------------------------------
@@ -177,6 +180,15 @@ static inline void add_bk_process(TickerProc* proc, const char* label)
 
 // F1 asks "is one of these carried" as an int; F2 only has the object lookup.
 static inline int inven_pid_is_carried(Object* obj, int pid) { return objectGetCarriedObjectByPid(obj, pid) != nullptr ? 1 : 0; }
+
+// The dodge's pose (combat_rt.cc rt_dodge_register, 2026-11-30): a sequence's priority and a character's sound
+// under F1's names. Plain forwards, written here because the generated table has no pairing for them yet.
+static inline int register_priority(int a1) { return _register_priority(a1); }
+static inline char* gsnd_build_character_sfx_name(Object* a1, int anim, int extra) { return sfxBuildCharName(a1, anim, extra); }
+static inline int register_object_play_sfx(Object* owner, const char* name, int delay)
+{
+    return animationRegisterPlaySoundEffect(owner, name, delay);
+}
 
 } // namespace fallout
 

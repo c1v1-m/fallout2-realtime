@@ -83,6 +83,15 @@
 // "Free movement". ⚠️ It does NOT add facings: the body travels at any angle, the sprite is still
 // one of six.
 #define GAME_CONFIG_FREE_MOVE_KEY "free_move"
+// THE DODGE (combat_rt.cc, rt_dodge_enabled): B with the left stick pushed (the keyboard: D with the
+// arrows) is a quickstep of two hexes that way, and a hit or a blast landing as he steps off misses. 2 AP
+// in a realtime fight, free out of one; in a Turn-based fight there is none. 1 = on (his pick „postav
+// úskok“, 2026-11-30), 0 = B as before. MODS row "Dodge".
+#define GAME_CONFIG_DODGE_KEY "dodge"
+// MODS "Wild Wasteland" (death_rewind.cc): every 10th death is a tape rewound to the save. Default 1, his zapni
+// v obou falloutech (2026-12-15). The other key is its count of deaths, not a setting.
+#define GAME_CONFIG_WILD_WASTELAND_KEY "wild_wasteland"
+#define GAME_CONFIG_WILD_WASTELAND_DEATHS_KEY "wild_wasteland_deaths"
 // Let RadAway cancel a radiation dose that is ALREADY QUEUED, instead of only lowering the counter
 // that decides how bad the NEXT one will be. 0 = vanilla. -> critter_radaway_cancels, MODS row
 // "RadAway clears dose".
@@ -258,6 +267,8 @@
 // MODS "Rumble" (default 1, his call 2026-11-08): a short pulse on the pad when the dude is hurt, harder the bigger
 // the share of his hit points, and when something blows up near him, harder the closer (gamepad_ui.cc). 0 = never.
 #define GAME_CONFIG_RUMBLE_KEY "rumble"
+// MODS "Hit numbers" (fight_hud.cc): 1 = the damage of every blow floats up over the one it hit.
+#define GAME_CONFIG_HIT_NUMBERS_KEY "hit_numbers"
 // R3 auto-lock reach: range (tiles) = max(PERCEPTION * lock_range_pe_scale, lock_range_min). Same
 // shape as the NPC aggro radius. Raise the scale if a low-Perception character with a long gun ends
 // up unable to lock anything he can shoot.

@@ -17,6 +17,7 @@
 #endif
 
 #include <SDL.h>
+#include <algorithm>
 
 #include "game/combat_rt.h"
 #include "game/combatai.h" // aiSetChemUse, the spawn option `chem`
@@ -33,6 +34,7 @@
 #include "game/item.h"
 #include "game/loadsave.h"
 #include "game/map.h"
+#include "game/mods_page.h"
 #include "game/scripts.h"
 #include "game/worldmap.h"
 #include "game/object.h"
@@ -78,6 +80,7 @@ namespace fallout {
 //   dude elevation <0-2>               the floor of the map (default: the map's entrance floor); the
 //                                      enemies are spawned on the same floor
 //   dude stat <ST|PE|EN|CH|IN|AG|LK> <value>
+//   dude level <n>                     experience up to level n (its perk and skill points wait on the sheet)
 //   dude hp <n>                        maximum HP, as a higher-level character would have
 //   dude skill <small_guns|big_guns|energy|unarmed|melee|throwing|first_aid|sneak|lockpick|steal|
 //              traps|science|repair|speech|doctor> <level>
@@ -118,10 +121,17 @@ namespace fallout {
 //                                      unlocked attack picks its own target
 //        hunt                          walk (pathfinder) at the nearest enemy and fight it; with none left,
 //                                      (F2) run down the nearest slave-run runaway and strike it
+//        quickstep                     stand, and `reaction` s after an attack at him gets under way (after a
+//                                      shooter's raise, ANIM_POINT, once it fires) press B with the left stick
+//                                      pushed sideways to its line (THE DODGE), once per attack, alternating
+//                                      sides; [tile] = push the stick toward that tile instead (away from a
+//                                      swing: the tile behind him)
 //        aimother [tile]               hold LT and RT, and flick the RIGHT stick from the locked critter
 //                                      toward the tile (or the nearest other enemy) every 0.6 s
 //                                      (pre-aiming at one peeking round a corner)
 //   reaction <seconds>                 the dodger's reaction time (default 0.3)
+//   unaware                            after provoke: no one remembers him as its attacker, so each must SEE him
+//                                      before it comes (a guard on watch)
 //   provoke                            every critter already on the dude's floor turns hostile (as a
 //                                      base alarm does) -- it still has to see him before it comes
 //   cfg <key> <value>                  a [preferences] value for THIS run (run.js also passes it on the command
@@ -166,6 +176,9 @@ namespace fallout {
 //   tap <ms> <button> [hold_ms]        down, and up again hold_ms later (default 120)
 //   axis <ms> <axis> <value>           -32768..32767; a TRIGGER is released at -32768 and fully
 //                                      pulled at 32767 (the pad starts centred, triggers released)
+//   sdlkey <ms> <key> <0|1>               a keyboard key down (1) or up (0) by SDL's name (D, Space, Up...), into SDL's
+//                                      queue as a real one -- held, the engine repeats it. ⚠️ SDL_GetKeyboardState does
+//                                      not see it, so the arrows' walk does not
 //   open <ms> <screen>                 open a screen THE WAY THE PAD DOES, from the world:
 //        sheet                         D-pad down held 500 ms (the pad's hold is 350)
 //        pipboy                        D-pad up held 500 ms (refused in combat, as for the player)
@@ -177,9 +190,13 @@ namespace fallout {
 //                                      Opened by the game loop: the timeline waits until the world is
 //                                      back on top, and the lines after it are timed from the open.
 //   note <ms> <text...>                a marker in the trace
+//   clip <ms> <name> <n> <ms each> [pid]   a film of n pictures for the MODS page (clip-<name>.raw beside the exe)
+//                                      [pid|screen]: framed on him and that critter, or the whole screen at 1/4
 //   shot <ms>                          a screenshot (scrNNNNN.bmp beside the exe), a modal screen included
 //   talk <ms> <pid>                    the dude talks to the nearest critter of that pid wherever it stands
 //                                      (action_talk_to, the use prompt's TALK), for one that paces about
+//   stickto <ms> <tile> [deg]          the left stick pushed from him toward that tile, turned deg degrees
+//                                      (counter-clockwise); an `axis` line lets go
 //   walkto <ms> <tile>                 the dude runs there along the pathfinder's route (a click's walk),
 //                                      for the long way across a level; traced with its step count
 //   mapgo <ms> <MAP.MAP> [tile] [elev] (Fallout 2) a map change the way a script's load_map asks for one
@@ -200,6 +217,11 @@ namespace fallout {
 //                                      still has to perceive him) -- a fight that starts when the scenario says
 //   key <ms> <code>                    a key typed (the keyboard's queue, GNW_add_input_buffer): e.g. 32, the END
 //                                      TURN button's code, read by a Turn-based fight's own loop (MODS "Combat")
+//   wait <ms> <what> [timeout ms]      (Turn-based, from Fallout 1) the timeline stands still until the game is
+//                                      there: turn = the dude's NEXT turn with his bar on and his body free, ready =
+//                                      his turn and he can act, enemy = a fight and not his turn, combat = a fight,
+//                                      peace = no fight (default timeout 20000). The lines after it count from the
+//                                      moment it was met (+ms), as after an open; traced waited= or wait-timeout
 //
 //   buttons: a b x y back guide start leftstick rightstick leftshoulder rightshoulder dpup dpdown
 //            dpleft dpright, or A B X Y BACK START L3 R3 LB RB UP DOWN LEFT RIGHT
@@ -232,9 +254,10 @@ enum {
     AT_RT_HOLD,
     AT_AIM_OTHER,
     AT_HUNT,
+    AT_QUICKSTEP,
 };
 
-static const char* const at_policy_names[] = { "idle", "fight", "advance", "kite", "goto", "shoot", "throw", "throwfree", "strafe", "dodge", "shootmove", "heal", "use", "healhold", "rthold", "aimother", "hunt" };
+static const char* const at_policy_names[] = { "idle", "fight", "advance", "kite", "goto", "shoot", "throw", "throwfree", "strafe", "dodge", "shootmove", "heal", "use", "healhold", "rthold", "aimother", "hunt", "quickstep" };
 
 typedef struct AtItem {
     int pid;
@@ -329,6 +352,7 @@ static int at_mvar_count = 0;
 // (a quest step tested on its own: the guards at a door are a fight, not the door).
 static int at_clear_radius = -1;
 static bool at_provoke = false;
+static bool at_unaware = false; // `unaware`: whoHitMe cleared after the provoke, so they must see him first
 // "census": every critter on every floor of the map, traced at the start ([FLOW/census]) -- who a real
 // map holds and where, before writing a scenario for it (2026-10-23, Fallout 2's temple is ARCAVES).
 static bool at_census = false;
@@ -369,6 +393,7 @@ static int at_dude_armor = -1;
 // "dude perk <n>": perks the dude gets before the run (perkAddForce, so a level or stat requirement is no bar).
 #define AT_MAX_DUDE_PERKS 8
 static int at_dude_perks[AT_MAX_DUDE_PERKS];
+static int at_dude_level = 0;
 static int at_dude_perk_count = 0;
 static AtSpawn at_spawns[AT_MAX_SPAWNS];
 static int at_spawn_count = 0;
@@ -397,8 +422,27 @@ enum {
     AT_STEP_HOSTILE, // index = pid: the nearest critter of it turns on the dude, as a script's attack() does
     AT_STEP_MOUSE, // index = dx, value = dy: what a real mouse says on the next frame (autotest_take_mouse)
     AT_STEP_SCREEN, // a screenshot of the PRESENTED frame -- the screen surface itself, not a recomposition (at_dump_presented)
+    AT_STEP_SDLKEY, // index = SDL scancode, value = 0/1: a keyboard key up / down, as SDL hands the game a real one
     AT_STEP_KEY, // index = a key code, as if typed (GNW_add_input_buffer): the keyboard's own keys (from Fallout 1)
+    AT_STEP_STICKTO, // index = tile, value = degrees: the left stick pushed from him toward that tile
+    AT_STEP_CLIP, // index = pictures, value = ms each, text = "name|pid": a film for the MODS page
+    AT_STEP_WAIT, // index = AT_WAIT_*, value = timeout ms: the timeline stands still until the game is there
 };
+
+// `wait <ms> <what> [timeout ms]` (MODS "Combat" Turn-based tests, from Fallout 1): a turn-based fight runs on the
+// game's pace, not the wall clock's, so a press is timed from the moment the turn it belongs to is there. The lines
+// after a wait count from the moment it was met (`+<ms>`), as after an `open`.
+enum {
+    AT_WAIT_TURN, // the dude's NEXT turn: a new input loop (_combat_input), his bar on, his body free
+    AT_WAIT_READY, // his turn and he can act: the bar on, the body free (a walk or a swing done)
+    AT_WAIT_ENEMY, // a fight, and not his input loop
+    AT_WAIT_COMBAT, // a fight
+    AT_WAIT_PEACE, // no fight
+    AT_WAIT_AIMED, // the turn's cursor is on an enemy (combat_rt_tb_cursor_target)
+    AT_WAIT_HAND, // ...on a thing to use: the hand
+    AT_WAIT_COUNT,
+};
+static const char* at_wait_names[AT_WAIT_COUNT] = { "turn", "ready", "enemy", "combat", "peace", "aimed", "hand" };
 
 enum {
     AT_SCREEN_SHEET,
@@ -408,6 +452,7 @@ enum {
     AT_SCREEN_OPTIONS,
     AT_SCREEN_CREATION,
     AT_SCREEN_SELECTOR,
+    AT_SCREEN_FIRSTSTART, // the first start's Vanilla / Mods (mods_first_start, forced)
 };
 
 // How the pad opens each screen from the world (gamepad_ui.cc: the D-pad holds, BACK / START taps).
@@ -425,6 +470,7 @@ static const struct {
     { "options", SDL_CONTROLLER_BUTTON_START, 120 },
     { "creation", -1, 0 },
     { "selector", -1, 0 },
+    { "firststart", -1, 0 },
 };
 
 typedef struct AtStep {
@@ -469,6 +515,7 @@ static int at_strafe_dir = 1;
 static bool at_was_targeted = false;
 static float at_dodge_until = 0.0f;
 static float at_dodge_from = 0.0f;
+static bool at_quickstep_pressed = true; // "quickstep": this attack's B already pressed (none planned yet)
 static float at_reaction = 0.3f; // a player notices the wind-up this late (scenario "reaction")
 static bool at_was_attacking = false;
 static float at_move_until = 0.0f;
@@ -476,9 +523,13 @@ static float at_move_until = 0.0f;
 // timeline run state
 static bool at_tl_running = false;
 static Uint32 at_tl_t0 = 0; // SDL_GetTicks() at the start line
+static AtStep at_clip_plan; // `clip`: not a step, so the bot's plan goes on (a timeline line ends it)
+static int at_clip_plan_ms = -1;
 static int at_tl_shift = 0; // ms the timeline waited for a game-loop open
 static int at_tl_next = 0;
 static int at_tl_open = -1; // the AT_STEP_OPEN step waiting for autotest_tick, or -1
+static int at_tl_wait_since = -1; // wall ms the current AT_STEP_WAIT began waiting, or -1
+static int at_tl_turn_serial = 0; // the dude's input loop the last `wait turn` was met in
 static int at_mouse_dx = 0; // AT_STEP_MOUSE motion not yet taken by the mouse hook (autotest_take_mouse)
 static int at_mouse_dy = 0;
 static int at_tl_modal = -2; // the topmost modal window last traced (-2 = none traced yet)
@@ -681,6 +732,7 @@ static bool at_parse_step(char** tok, int n)
     bool open = strcmp(tok[0], "open") == 0;
     bool note = strcmp(tok[0], "note") == 0;
     bool walkto = strcmp(tok[0], "walkto") == 0;
+    bool stickto = strcmp(tok[0], "stickto") == 0;
     bool talk = strcmp(tok[0], "talk") == 0;
     bool shot = strcmp(tok[0], "shot") == 0;
     bool mapgo = strcmp(tok[0], "mapgo") == 0;
@@ -692,9 +744,41 @@ static bool at_parse_step(char** tok, int n)
     bool mouse = strcmp(tok[0], "mouse") == 0;
     bool screen = strcmp(tok[0], "screen") == 0;
     bool key = strcmp(tok[0], "key") == 0;
-    if (!button && !tap && !axis && !open && !note && !walkto && !talk && !shot && !mapgo && !clock && !area && !wmat
-        && !squad && !hostile && !mouse && !screen && !key) {
+    // clip <ms> <name> <pictures> <ms each> [<pid>]: a film for the MODS page (mods_clip.cc), MODS_CLIP_W x MODS_CLIP_H of
+    // the presented screen round the dude -- or half way between him and the nearest critter of <pid> -- written beside
+    // the exe as clip-<name>.raw ("RTCL", u32 width, height, pictures, ms each, then the pictures). pack-clips.js packs them.
+    if (strcmp(tok[0], "clip") == 0) {
+        if (n >= 5) {
+            memset(&at_clip_plan, 0, sizeof(at_clip_plan));
+            at_clip_plan.index = atoi(tok[3]);
+            at_clip_plan.value = atoi(tok[4]);
+            snprintf(at_clip_plan.text, sizeof(at_clip_plan.text), "%s|%s", tok[2], n >= 6 ? tok[5] : "0");
+            at_clip_plan_ms = atoi(tok[1]);
+        } else {
+            at_bad_line("clip", n >= 3 ? tok[2] : tok[0]);
+        }
+        return true;
+    }
+    bool wait = strcmp(tok[0], "wait") == 0;
+    bool sdlkey = strcmp(tok[0], "sdlkey") == 0;
+    if (!button && !tap && !axis && !open && !note && !walkto && !stickto && !talk && !shot && !mapgo && !clock && !area && !wmat
+        && !squad && !hostile && !mouse && !screen && !key && !wait && !sdlkey) {
         return false;
+    }
+    // wait <ms> turn|ready|enemy|combat|peace [timeout ms]
+    if (wait) {
+        int what = -1;
+        for (int i = 0; n >= 3 && i < AT_WAIT_COUNT; i++) {
+            if (strcmp(tok[2], at_wait_names[i]) == 0) {
+                what = i;
+            }
+        }
+        if (what < 0) {
+            at_bad_line("unknown wait", n >= 3 ? tok[2] : tok[0]);
+        } else {
+            at_add_step(at_step_time(tok[1]), AT_STEP_WAIT, what, n >= 4 ? atoi(tok[3]) : 20000);
+        }
+        return true;
     }
     // key <ms> <code>: a key typed, as the keyboard queues it -- e.g. 32, the END TURN button's own code, inside a
     // Turn-based fight (MODS "Combat"), whose loops read the keyboard and not the main loop's layers.
@@ -722,14 +806,27 @@ static bool at_parse_step(char** tok, int n)
         at_add_step(at_step_time(tok[1]), AT_STEP_SHOT, 0, 0);
         return true;
     }
-    if (n < 3 || ((button || axis) && n < 4)) {
+    if (n < 3 || ((button || axis || sdlkey) && n < 4)) {
         at_bad_line("too short", tok[0]);
         return true;
     }
 
     int ms = at_step_time(tok[1]);
+    if (sdlkey) {
+        SDL_Scancode scancode = SDL_GetScancodeFromName(tok[2]);
+        if (scancode == SDL_SCANCODE_UNKNOWN) {
+            at_bad_line("unknown key", tok[2]);
+        } else {
+            at_add_step(ms, AT_STEP_SDLKEY, (int)scancode, atoi(tok[3]) != 0 ? 1 : 0);
+        }
+        return true;
+    }
     if (walkto) {
         at_add_step(ms, AT_STEP_WALKTO, atoi(tok[2]), 0);
+        return true;
+    }
+    if (stickto) {
+        at_add_step(ms, AT_STEP_STICKTO, atoi(tok[2]), n >= 4 ? atoi(tok[3]) : 0);
         return true;
     }
     if (talk) {
@@ -847,6 +944,8 @@ static bool at_parse(const char* path)
             at_reaction = (float)atof(tok[1]);
         } else if (strcmp(tok[0], "provoke") == 0) {
             at_provoke = true;
+        } else if (strcmp(tok[0], "unaware") == 0) {
+            at_unaware = true;
         } else if (strcmp(tok[0], "census") == 0) {
             at_census = true;
         } else if (strcmp(tok[0], "teamfight") == 0 && n >= 3) {
@@ -953,6 +1052,8 @@ static bool at_parse(const char* path)
                 at_dude_armor = atoi(tok[2]);
             } else if (strcmp(tok[1], "quickslot") == 0 && n >= 4) {
                 at_dude_quickslot[strcmp(tok[2], "rb") == 0 ? 1 : 0] = atoi(tok[3]);
+            } else if (strcmp(tok[1], "level") == 0) {
+                at_dude_level = atoi(tok[2]);
             } else if (strcmp(tok[1], "perk") == 0 && at_dude_perk_count < AT_MAX_DUDE_PERKS) {
                 at_dude_perks[at_dude_perk_count++] = atoi(tok[2]);
             }
@@ -1302,6 +1403,9 @@ void autotest_setup_world()
     for (int i = 0; i < at_dude_perk_count; i++) {
         perkAddForce(obj_dude, at_dude_perks[i]);
     }
+    for (int guard = 0; guard < 60 && at_dude_level > 0 && pcGetStat(PC_STAT_LEVEL) < at_dude_level; guard++) {
+        pcAddExperience(pcGetExperienceForNextLevel() - pcGetStat(PC_STAT_EXPERIENCE));
+    }
 
     // ⚠️ THE PARTY STANDS WHERE THIS MAP IS ON THE WORLD MAP, as it would after walking there. A map
     // change (an elevator, a door into the next map) calls worldmap_script_jump, which otherwise
@@ -1549,6 +1653,7 @@ void autotest_setup_world()
         trace_event(TRACE_FLOW, "autotest", "provoked %d critters", provoked);
     }
 
+
     if (tbAttacker != NULL) {
         at_tb_request(tbAttacker, tbEngaging, at_provoke ? "provoke" : "hostile");
     }
@@ -1623,10 +1728,11 @@ void autotest_setup_world()
         trace_event(TRACE_WARN, "autotest", "the `at` plan is ignored -- the timeline owns the pad");
     }
 
-    // ...and which combat mode runs (MODS "Combat"): the start line ends with it.
-    trace_event(TRACE_FLOW, "autotest", "start scenario=%s file=%s map=%s seed=%d duration=%.0f dude=%d spawns=%d pad=%d steps=%d combat=%s",
-        at_name, at_file, at_map_name, at_seed, at_duration, obj_dude->tile, at_spawn_count, at_joy_index, at_step_count,
-        combat_rt_enabled() ? "rt" : "tb");
+    // ...and which combat mode runs (MODS "Combat"), FIRST: a trace line is cut at TRACE_LINE_MAX, and the
+    // scenario's full path after it can be long enough to take a field at the end with it.
+    trace_event(TRACE_FLOW, "autotest", "start combat=%s scenario=%s file=%s map=%s seed=%d duration=%.0f dude=%d spawns=%d pad=%d steps=%d",
+        combat_rt_enabled() ? "rt" : "tb", at_name, at_file, at_map_name, at_seed, at_duration, obj_dude->tile,
+        at_spawn_count, at_joy_index, at_step_count);
     // The `cfg` lines went in before the trace was open (autotest_apply_cfg): what the game holds now, read back.
     for (int i = 0; i < at_cfg_count; i++) {
         char* now = NULL;
@@ -1961,6 +2067,205 @@ static void at_tl_watch_modal(int wall)
     autotest_finish();
 }
 
+// Is the game where a `wait` step waits for it to be (AT_WAIT_*)? `serial`: the dude's input loop now.
+static bool at_wait_met(int what, int* serial)
+{
+    bool open = combat_tb_dude_input_open(serial);
+    bool free = obj_dude != NULL && anim_busy(obj_dude) == 0 && intface_is_enabled();
+    switch (what) {
+    case AT_WAIT_TURN:
+        return open && *serial > at_tl_turn_serial && free;
+    case AT_WAIT_READY:
+        return open && free;
+    case AT_WAIT_ENEMY:
+        return isInCombat() && !open;
+    case AT_WAIT_COMBAT:
+        return isInCombat();
+    case AT_WAIT_PEACE:
+        return !isInCombat();
+    case AT_WAIT_AIMED:
+        return combat_rt_tb_cursor_target() != NULL;
+    case AT_WAIT_HAND:
+        return combat_rt_tb_cursor_on() && gmouse_3d_get_mode() == GAME_MOUSE_MODE_ARROW;
+    }
+    return true;
+}
+
+// --- `clip`: a film for the MODS page ---
+#define AT_CLIP_W 200
+#define AT_CLIP_H 150
+static int at_clip_w = AT_CLIP_W; // `screen`: the whole screen, every at_clip_step-th pixel
+static int at_clip_h = AT_CLIP_H;
+static int at_clip_step = 1;
+
+static unsigned char* at_clip_pixels = NULL;
+static int at_clip_pictures = 0;
+static int at_clip_taken = 0;
+static int at_clip_every = 0;
+static Uint32 at_clip_last = 0;
+static int at_clip_x = 0;
+static int at_clip_y = 0;
+static Object* at_clip_partner = NULL; // at the start the film centres the half way point between him and it
+static int at_clip_anchor = -1; // ...and from then on keeps to the ground: the tile he stood on, and how far from it
+static int at_clip_ox = 0;
+static int at_clip_oy = 0;
+static char at_clip_name[48];
+
+static void at_clip_start(AtStep* st)
+{
+    char name[64];
+    snprintf(name, sizeof(name), "%s", st->text);
+    char* bar = strchr(name, '|');
+    int pid = 0;
+    bool screen = false;
+    if (bar != NULL) {
+        *bar = '\0';
+        pid = atoi(bar + 1);
+        screen = strcmp(bar + 1, "screen") == 0;
+    }
+    if (obj_dude == NULL || gSdlSurface == NULL || st->index <= 0 || st->index > 400) {
+        trace_event(TRACE_FLOW, "autotest", "clip name=%s refused", name);
+        return;
+    }
+    at_clip_partner = NULL;
+    at_clip_anchor = -1;
+    if (pid != 0) {
+        Object** list = NULL;
+        int count = obj_create_list(-1, map_elevation, OBJ_TYPE_CRITTER, &list);
+        Object* best = NULL;
+        int bestDist = 0;
+        for (int i = 0; i < count; i++) {
+            if (list[i] != obj_dude && list[i]->pid == pid) {
+                int d = obj_dist(obj_dude, list[i]);
+                if (best == NULL || d < bestDist) {
+                    best = list[i];
+                    bestDist = d;
+                }
+            }
+        }
+        at_clip_partner = best;
+        if (list != NULL) {
+            obj_delete_list(list);
+        }
+    }
+    at_clip_step = screen ? 4 : 1;
+    at_clip_w = screen ? gSdlSurface->w / at_clip_step : AT_CLIP_W;
+    at_clip_h = screen ? gSdlSurface->h / at_clip_step : AT_CLIP_H;
+    free(at_clip_pixels);
+    at_clip_pixels = (unsigned char*)malloc((size_t)at_clip_w * at_clip_h * st->index);
+    at_clip_pictures = at_clip_pixels != NULL ? st->index : 0;
+    at_clip_taken = 0;
+    at_clip_every = std::max(16, st->value);
+    at_clip_last = 0;
+    snprintf(at_clip_name, sizeof(at_clip_name), "%s", name);
+    trace_event(TRACE_FLOW, "autotest", "clip name=%s pictures=%d every=%d partner=%d", name, at_clip_pictures,
+        at_clip_every, at_clip_partner != NULL ? at_clip_partner->id : -1);
+}
+
+static void at_clip_tick();
+
+// `unaware`: 0.2 s in, once -- the realtime actors have cached "hostile" by then (from whoHitMe), and from then on
+// no one remembers him as its attacker, so each must see him before it comes.
+static void at_unaware_poll(int ms)
+{
+    static bool done = false;
+    if (!at_unaware || done || ms < 200 || obj_dude == NULL) {
+        return;
+    }
+    done = true;
+    Object** list = NULL;
+    int count = obj_create_list(-1, obj_dude->elevation, OBJ_TYPE_CRITTER, &list);
+    int cleared = 0;
+    for (int i = 0; i < count; i++) {
+        if (list[i] != obj_dude && list[i]->data.critter.combat.whoHitMe == obj_dude) {
+            list[i]->data.critter.combat.whoHitMe = NULL;
+            cleared++;
+        }
+    }
+    if (list != NULL) {
+        obj_delete_list(list);
+    }
+    trace_event(TRACE_FLOW, "autotest", "unaware cleared=%d", cleared);
+}
+
+// Both clocks call it, the timeline's and the bot's: whichever runs.
+static void at_clip_poll(int ms)
+{
+    at_unaware_poll(ms);
+    if (at_clip_plan_ms >= 0 && ms >= at_clip_plan_ms) {
+        at_clip_plan_ms = -1;
+        at_clip_start(&at_clip_plan);
+    }
+    at_clip_tick();
+}
+
+static void at_clip_tick()
+{
+    if (at_clip_pictures == 0 || gSdlSurface == NULL) {
+        return;
+    }
+    Uint32 now = SDL_GetTicks();
+    if (at_clip_last != 0 && now - at_clip_last < (Uint32)at_clip_every) {
+        return;
+    }
+    at_clip_last = at_clip_last == 0 ? now : at_clip_last + at_clip_every;
+    int ax;
+    int ay;
+    if (at_clip_step > 1) {
+        at_clip_x = 0;
+        at_clip_y = 0;
+    } else if (obj_dude != NULL && at_clip_anchor == -1 && tile_coord(obj_dude->tile, &ax, &ay, obj_dude->elevation) != -1) {
+        Rect body;
+        obj_bound(obj_dude, &body);
+        int cx = (body.ulx + body.lrx) / 2;
+        int cy = (body.uly + body.lry) / 2;
+        if (at_clip_partner != NULL && at_clip_partner->elevation == obj_dude->elevation) {
+            Rect other;
+            obj_bound(at_clip_partner, &other);
+            cx = (cx + (other.ulx + other.lrx) / 2) / 2;
+            cy = (cy + (other.uly + other.lry) / 2) / 2;
+        }
+        at_clip_anchor = obj_dude->tile;
+        at_clip_ox = cx - ax;
+        at_clip_oy = cy - ay;
+    }
+    if (at_clip_step == 1 && at_clip_anchor != -1 && tile_coord(at_clip_anchor, &ax, &ay, map_elevation) != -1) {
+        int cx = ax + at_clip_ox;
+        int cy = ay + at_clip_oy;
+        at_clip_x = std::max(0, std::min(cx - AT_CLIP_W / 2, gSdlSurface->w - AT_CLIP_W));
+        at_clip_y = std::max(0, std::min(cy - AT_CLIP_H / 2, gSdlSurface->h - AT_CLIP_H));
+    }
+    unsigned char* dest = at_clip_pixels + (size_t)at_clip_w * at_clip_h * at_clip_taken;
+    for (int y = 0; y < at_clip_h; y++) {
+        const unsigned char* src = (unsigned char*)gSdlSurface->pixels + gSdlSurface->pitch * (at_clip_y + y * at_clip_step) + at_clip_x;
+        for (int x = 0; x < at_clip_w; x++) {
+            dest[y * at_clip_w + x] = src[x * at_clip_step];
+        }
+    }
+    at_clip_taken++;
+    if (at_clip_taken < at_clip_pictures) {
+        return;
+    }
+
+    char path[1024];
+    char* base = SDL_GetBasePath();
+    snprintf(path, sizeof(path), "%sclip-%s.raw", base != NULL ? base : "", at_clip_name);
+    SDL_free(base);
+    FILE* stream = fopen(path, "wb");
+    if (stream != NULL) {
+        unsigned int head[4] = { (unsigned int)at_clip_w, (unsigned int)at_clip_h, (unsigned int)at_clip_pictures, (unsigned int)at_clip_every };
+        fwrite("RTCL", 1, 4, stream);
+        fwrite(head, sizeof(head), 1, stream);
+        fwrite(at_clip_pixels, (size_t)at_clip_w * at_clip_h, at_clip_pictures, stream);
+        fclose(stream);
+    }
+    trace_event(TRACE_FLOW, "autotest", "clip-done name=%s pictures=%d written=%d", at_clip_name, at_clip_pictures,
+        stream != NULL ? 1 : 0);
+    free(at_clip_pixels);
+    at_clip_pixels = NULL;
+    at_clip_pictures = 0;
+}
+
 // The GNW background process: every get_input() of every loop runs it, the world's and each screen's.
 static void at_tl_bk()
 {
@@ -1974,6 +2279,7 @@ static void at_tl_bk()
     }
 
     int t = wall - at_tl_shift;
+    at_clip_poll(t);
     while (at_tl_next < at_step_count && at_tl_open < 0) {
         AtStep* st = &(at_steps[at_tl_next]);
         if (t < st->ms) {
@@ -1998,6 +2304,21 @@ static void at_tl_bk()
             at_mouse_dx += st->index;
             at_mouse_dy += st->value;
             break;
+        case AT_STEP_SDLKEY: {
+            // Into SDL's own queue, so the engine takes it exactly as a real key (input.cc): the keyboard layer's
+            // state and the engine's key repeat while it stays down. ⚠️ SDL_GetKeyboardState never sees it -- what
+            // reads keys that way (the arrows' walk, rt_keyboard_walk) does not.
+            SDL_Event e;
+            SDL_zero(e);
+            e.type = st->value != 0 ? SDL_KEYDOWN : SDL_KEYUP;
+            e.key.state = st->value != 0 ? SDL_PRESSED : SDL_RELEASED;
+            e.key.keysym.scancode = (SDL_Scancode)st->index;
+            e.key.keysym.sym = SDL_GetKeyFromScancode((SDL_Scancode)st->index);
+            SDL_PushEvent(&e);
+            trace_event(TRACE_FLOW, "autotest", "sdlkey t=%d %s=%d", t, SDL_GetScancodeName((SDL_Scancode)st->index),
+                st->value);
+            break;
+        }
         case AT_STEP_AXIS:
             at_axis((SDL_GameControllerAxis)st->index, (Sint16)st->value);
             trace_event(TRACE_FLOW, "autotest", "axis t=%d %s=%d", t, at_axis_name(st->index), st->value);
@@ -2018,6 +2339,23 @@ static void at_tl_bk()
         case AT_STEP_NOTE:
             trace_event(TRACE_FLOW, "autotest", "note t=%d %s", t, st->text);
             break;
+        case AT_STEP_STICKTO: {
+            // Screen Y is down, as the stick's: the push is the screen direction from him to the tile, turned by
+            // st->value degrees (counter-clockwise on the screen). A later axis line lets go.
+            int fromX;
+            int fromY;
+            int toX;
+            int toY;
+            if (obj_dude != NULL && tile_coord(obj_dude->tile, &fromX, &fromY, obj_dude->elevation) != -1
+                && tile_coord(st->index, &toX, &toY, obj_dude->elevation) != -1) {
+                double a = atan2(-(double)(toY - fromY), (double)(toX - fromX)) + st->value * 3.14159265358979 / 180.0;
+                at_axis(SDL_CONTROLLER_AXIS_LEFTX, (Sint16)(cos(a) * 32767.0));
+                at_axis(SDL_CONTROLLER_AXIS_LEFTY, (Sint16)(-sin(a) * 32767.0));
+                trace_event(TRACE_FLOW, "autotest", "stickto t=%d from=%d to=%d deg=%d angle=%d", t, obj_dude->tile, st->index,
+                    st->value, (int)(a * 180.0 / 3.14159265358979));
+            }
+            break;
+        }
         case AT_STEP_WALKTO: {
             // The long way through a level, whose turns no stick timeline can be written for: the route is
             // the pathfinder's, as a click would walk it. 0 steps = no way there (a force field, a door).
@@ -2134,6 +2472,33 @@ static void at_tl_bk()
                 critter != NULL ? critter->id : -1, critter != NULL ? critter->tile : -1);
             break;
         }
+        case AT_STEP_WAIT: {
+            if (at_tl_wait_since < 0) {
+                at_tl_wait_since = wall;
+            }
+            int serial = 0;
+            bool met = at_wait_met(st->index, &serial);
+            if (!met && wall - at_tl_wait_since < st->value) {
+                return; // the timeline stands still
+            }
+            if (met) {
+                if (st->index == AT_WAIT_TURN) {
+                    at_tl_turn_serial = serial;
+                }
+                trace_event(TRACE_FLOW, "autotest", "waited for=%s t=%d waited=%d serial=%d ap=%d free=%d hp=%d",
+                    at_wait_names[st->index], st->ms, wall - at_tl_wait_since, serial,
+                    obj_dude != NULL ? obj_dude->data.critter.combat.ap : -1, combat_free_move,
+                    obj_dude != NULL ? critter_get_hits(obj_dude) : -1);
+            } else {
+                trace_event(TRACE_WARN, "autotest", "wait-timeout for=%s t=%d after=%d", at_wait_names[st->index],
+                    st->ms, wall - at_tl_wait_since);
+            }
+            // From here on the timeline counts from this moment, as after an `open`.
+            at_tl_shift = wall - st->ms;
+            t = wall - at_tl_shift;
+            at_tl_wait_since = -1;
+            break;
+        }
         }
         at_tl_next++;
     }
@@ -2159,6 +2524,11 @@ static int at_open_screen(int screen)
         gamepad_ui_bump_input_epoch();
         break;
     }
+    case AT_SCREEN_FIRSTSTART:
+        flush_input_buffer();
+        mods_first_start(true);
+        rc = 1;
+        break;
     case AT_SCREEN_SELECTOR:
 #if FALLOUT_RT_GAME == 2
         // New Game's character selection (2026-11-14), opened over the scenario's world as main.cc opens it over the
@@ -2216,6 +2586,7 @@ void autotest_tick(float dt)
         return;
     }
     at_elapsed += dt;
+    at_clip_poll((int)(at_elapsed * 1000.0f));
 
     // "record <ms>": a presented frame every <ms> of real time, for a video of the run (2026-11-17, his „jestli budeš mít
     // někde video“). Not a timeline step, so the `at` bot plan still plays the fight. At most AT_RECORD_MAX frames.
@@ -2460,6 +2831,60 @@ void autotest_tick(float dt)
             at_button(SDL_CONTROLLER_BUTTON_X, true);
             break;
         }
+        case AT_QUICKSTEP: {
+            // THE DODGE as a player who sees the attack coming: `reaction` s after one at him gets under way, B
+            // pressed with the stick pushed (sideways to the attacker, or toward the phase's tile), once per attack.
+            // The stick is held 0.15 s round the press and let go: the slide goes on by itself.
+            at_axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT, -32768);
+            bool targeted = combat_rt_dude_targeted();
+            if (targeted && !at_was_targeted) {
+                at_dodge_from = at_elapsed + at_reaction;
+                at_dodge_until = at_dodge_from + 0.15f;
+                at_strafe_dir = -at_strafe_dir;
+                at_quickstep_pressed = false;
+                trace_event(TRACE_FLOW, "autotest", "quickstep-plan at=%.2f dir=%d ap=%d", at_elapsed, at_strafe_dir,
+                    combat_rt_player_ap());
+            }
+            at_was_targeted = targeted;
+            // A shooter still RAISING its gun (ANIM_POINT) has not fired: the countdown starts once it does -- the
+            // raise is the tell a player reads, and the dodge's i-frames last a third of a second.
+            Object* attacker = combat_rt_dude_attacker();
+            if (!at_quickstep_pressed && attacker != NULL && FID_ANIM_TYPE(attacker->fid) == ANIM_POINT) {
+                at_dodge_from = at_elapsed + at_reaction;
+                at_dodge_until = at_dodge_from + 0.15f;
+            }
+            if (enemy == NULL || at_elapsed < at_dodge_from || at_elapsed >= at_dodge_until) {
+                at_stick_still();
+                break;
+            }
+            int x1, y1, x2, y2;
+            tile_coord(obj_dude->tile, &x1, &y1, obj_dude->elevation);
+            float sx;
+            float sy;
+            if (phaseTile >= 0) {
+                tile_coord(phaseTile, &x2, &y2, obj_dude->elevation);
+                sx = (float)(x2 - x1);
+                sy = (float)(y2 - y1);
+            } else {
+                tile_coord(enemy->tile, &x2, &y2, obj_dude->elevation);
+                float dx = (float)(x2 - x1), dy = (float)(y2 - y1);
+                sx = -dy * at_strafe_dir;
+                sy = dx * at_strafe_dir;
+            }
+            float len = sqrtf(sx * sx + sy * sy);
+            if (len < 1.0f) {
+                len = 1.0f;
+            }
+            at_axis(SDL_CONTROLLER_AXIS_LEFTX, (Sint16)(32000.0f * sx / len));
+            at_axis(SDL_CONTROLLER_AXIS_LEFTY, (Sint16)(32000.0f * sy / len));
+            if (!at_quickstep_pressed) {
+                at_quickstep_pressed = true;
+                at_tap_frames[SDL_CONTROLLER_BUTTON_B] = 6;
+                trace_event(TRACE_FLOW, "autotest", "quickstep at=%.2f dir=%d ap=%d", at_elapsed, at_strafe_dir,
+                    combat_rt_player_ap());
+            }
+            break;
+        }
         case AT_SHOOT_MOVE: {
             bool attacking = combat_rt_dude_attacking();
             if (attacking && !at_was_attacking) {
@@ -2609,7 +3034,7 @@ void autotest_tick(float dt)
         at_end("time", 0.0f);
     } else if (dudeDead) {
         at_end("dude-dead", 2.0f);
-    } else if (at_spawn_count > 0) {
+    } else if (at_spawn_count > 0 && at_clip_pictures == 0 && at_clip_plan_ms < 0 /* a film runs to its end */) {
         bool anyAlive = false;
         for (int i = 0; i < at_spawn_count; i++) {
             if (at_spawns[i].hostile && at_spawns[i].obj != NULL && !critter_is_dead(at_spawns[i].obj)) {

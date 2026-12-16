@@ -1,0 +1,58 @@
+# TURN-BASED: X RELOADS AT THE ORIGINAL'S PRICE FOR THE GUN IN HAND (MODS "Combat" Turn-based, D6, review 2026-11-30).
+# The original's bar prices a reload with weaponGetActionPointCost's RELOAD: 1 for a gun with the Fast Reload perk, 0
+# for the Solar Scorcher, 2 for the rest -- the pad charged a flat 2 and refused the Speed Load's 1-AP reload. Here the
+# .44 Magnum Speed Load (pid 398: Fast Reload, 4 AP a shot, 6 rounds of pid 31); AG 8 = 9 AP. A knife raider with
+# plenty of hit points spawned hostile two rows south opens an original fight; PE 1 keeps him first.
+#   turn 1: LT locks him, two shots (4 + 4) leave 1 AP, X reloads for that 1 (the turn is then out of AP)
+#   turn 2: one shot (4: 5 left), X reloads for 1 (4 left), the Right hold ends the turn with 4
+name tb-pad-reload-fast
+map DESERT1.MAP
+seed 1
+duration 60
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 8
+dude stat PE 1
+dude hp 300
+dude skill small_guns 150
+dude armor 2
+dude wield 398
+dude item 31 24
+
+spawn 16777455 20500 rot 5 wield 4 hostile hp 600
+
+wait 0 turn 30000
+note +100 turn-1-two-shots
+axis +200 LT 32767
+axis +300 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+axis +300 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+note +200 reload-at-1-ap
+tap +300 X
+wait +600 turn 40000
+note +100 turn-2-shot-and-reload
+axis +300 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+tap +300 X
+wait +800 ready 8000
+note +300 end-turn-2
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+axis +100 LT -32768
+wait +0 enemy 10000
+note +1000 end
+
+expect autotest\] start combat=tb
+expect \[COMBAT/tb-attack\] who=DUDE .*weapon=398 .*ap=4 left=1 rc=0
+expect \[ACTION/reload-anim\] pid=398 .*ap=0
+expect \[COMBAT/tb-turn-end\] round=1 who=DUDE .*why=ap-out
+expect \[COMBAT/tb-attack\] who=DUDE .*weapon=398 .*ap=4 left=5 rc=0
+expect \[ACTION/reload-anim\] pid=398 .*ap=4
+expect-count 2 \[ACTION/reload\] .*anim=1
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=4
+expect-not \[INPUT/reload-refused\]
+expect-not WARN/autotest\] wait-timeout

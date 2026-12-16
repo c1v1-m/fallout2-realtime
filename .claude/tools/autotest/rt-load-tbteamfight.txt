@@ -1,0 +1,25 @@
+# REALTIME LOADS A TURN-BASED SAVE OF AN ENCOUNTER'S TEAM FIGHT (MODS "Combat", review 2026-11-30): run it right after
+# tb-teamfight-save. Realtime's rescue reads the original's combat block past and every whoHitMe goes; the two teams the
+# Turn-based save kept in the realtime chunk (RTTF) are set on each other again once the load is complete
+# (combat_rt_rearm_team_fight), as after a Realtime save -- the six raiders fight on, and nobody turns on the dude.
+# ⚠️ Reads build/Release/data/SAVEGAME/SLOT01 as tb-teamfight-save left it: run the pair through scratchpad
+# f2tb/fixlist.sh, which puts the folder's own SLOT01 back.
+#   1 the realtime team fight after the load
+name rt-load-tbteamfight
+map DESERT1.MAP
+loadslot 1
+seed 1
+duration 14
+
+screen 6000
+note 13000 end
+
+expect \[FLOW/autotest\] loadslot 1 rc=0
+expect autotest\] start combat=rt
+expect \[FLOW/combat-mode\] mode=realtime .*why=reset
+expect combat-load-rt\] skipped a turn-based block
+expect team-fight-load\] map=0 cur=0 elev=0 atkTeam=51 defTeam=50 apply=1
+expect team-fight-rearm\] map=0 elev=0
+expect-count >=1 \[COMBAT/attack\] NPC
+expect-not COMBAT/attack\] NPC .*->pid=16777216
+expect-not load-handler-failed

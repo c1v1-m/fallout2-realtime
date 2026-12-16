@@ -3843,6 +3843,13 @@ static void _object_move(int index)
                 }
 
                 v17 = (object->data.critter.combat.ap + _combat_free_move) <= 0;
+
+                // [ACTION/tb-step] (MODS "Combat" Turn-based): the dude's hex, paid -- what a stick walk, a
+                // click and a walkto cost, one line a hex; stop=1 on the hex that spent his last point.
+                if (object == gDude && combat_rt_turn_based()) {
+                    trace_event(TRACE_ACTION, "tb-step", "tile=%d cost=%d ap=%d free=%d stop=%d",
+                        object->tile, v18, object->data.critter.combat.ap, _combat_free_move, v17 ? 1 : 0);
+                }
             }
 
             sad_entry->field_20 += 1;
@@ -4798,6 +4805,19 @@ void anim_set_injection_timing(Object* critter)
     anim_injection_timing_obj = critter;
 }
 
+// The critter whose DODGE (combat_rt.cc, rt_dodge_register: the quickstep on B + left stick) is being
+// registered right now, and the slide's length -- the same kind of bracket. animationComputeTicksPerFrame
+// gives its ANIM_DODGE_ANIM one frame per two slide lengths: the slide steps the frames itself (see the
+// note there). A miss's dodge (no bracket) keeps the art's own pace.
+static Object* anim_dodge_timing_obj = NULL;
+static float anim_dodge_timing_seconds = 0.0f;
+
+void anim_set_dodge_timing(Object* critter, float seconds)
+{
+    anim_dodge_timing_obj = critter;
+    anim_dodge_timing_seconds = seconds;
+}
+
 // START AN ANIMATION PART WAY IN (2026-10-19, the held heal chain: "kus animace píchnutí znova"). A
 // bracket like the timing ones: set around the reg_anim_end that starts the animation, and the ANIMATE
 // description that begins for this critter inside it starts at that frame instead of 0 --
@@ -5608,6 +5628,36 @@ int anim_move_repoint(Object* obj, const int* rots, int count, int* newDest)
     return -1;
 }
 
+// Drop the steps of obj's live walk that have not started: the step in progress is finished and the
+// walk ends on that hex's centre. Returns 0 when there was a walk to cut short.
+//
+// ⚠️ FOR THE TURN-BASED PAD (MODS "Combat"): a hex in the original's fight is paid at the crossing, so
+// a stick let go mid-step must neither snap the dude back (anim_clear_pending, dude_stand) -- the step
+// is half walked -- nor walk on into the hexes queued behind it, which he did not ask for and would pay.
+// field_24 is rebuilt to the step's own hex, or a blocked step would re-path to the old destination.
+int anim_move_truncate(Object* obj)
+{
+    for (int i = 0; i < gAnimationCurrentSad; i++) {
+        AnimationSad* sad_entry = &(gAnimationSads[i]);
+        if (sad_entry->obj != obj) {
+            continue;
+        }
+
+        if (sad_entry->field_20 == -1000 || (sad_entry->flags & ANIM_SAD_STRAIGHT) != 0) {
+            return -2;
+        }
+
+        int step = sad_entry->field_20 < 0 ? 0 : sad_entry->field_20;
+        if (step + 1 < sad_entry->field_1C) {
+            sad_entry->field_1C = step + 1;
+        }
+        sad_entry->field_24 = tileGetTileInDirection(obj->tile, sad_entry->rotations[step], 1);
+        return 0;
+    }
+
+    return -1;
+}
+
 int anim_extend_move(Object* obj, int rotation, int count)
 {
     for (int i = 0; i < gAnimationCurrentSad; i++) {
@@ -5871,6 +5921,17 @@ unsigned int animationComputeTicksPerFrame(Object* object, int fid)
                 }
             }
         }
+    }
+    // ⚠️ THE DODGE'S POSE IS STEPPED BY ITS SLIDE (2026-11-30). The art is a miss's duck of 6-7 frames at
+    // 8-10 fps, 0.6-0.75 s; the quickstep slides in a quarter of that. A tpf fitted to the slide did not
+    // hold: _object_animate steps a sad at most ONE frame per game frame and restarts its wait from that
+    // frame, so a 36 ms frame came out 50 ms at 60 fps and the pose was still at frame 4 of 7 when the
+    // slide ended. So combat_rt's slide sets the frames itself, evenly over the slide, and ends the pose
+    // with it. The sad's own pace is one frame per TWO slide lengths: a bound should nothing step it, and
+    // never due before the slide is over -- at one slide length the sad's first step raced the slide's end
+    // and, finding the pose on its last frame, ended it a frame early (dodge-end why=taken pose=0/0).
+    if (object != NULL && object == anim_dodge_timing_obj && animType == ANIM_DODGE_ANIM && anim_dodge_timing_seconds > 0.0f) {
+        tpf = (unsigned int)ceilf(anim_dodge_timing_seconds * 2000.0f);
     }
 
     {

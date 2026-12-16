@@ -1,0 +1,57 @@
+# THE DODGE IN BOTH MODES, AND THE PAUSE MENU'S X IN THE MIDDLE OF ONE (2026-12-14, both modes in one build). Out of a
+# fight the dodge is the world layer's: the same and free in Realtime and in Turn-based. A switch made in the middle of a
+# slide (START 60 ms into it, X, B) leaves it whole: the menu holds the world, the mode changes on the first world frame
+# after it, the slide goes on to the end of its two hexes. Realtime: a dodge, and one with X to Turn-based inside it.
+# Turn-based: a dodge, and one with X back to Realtime inside it. Realtime: one more. Nobody else is about.
+# ⚠️ X writes fallout2.cfg (realtime_combat 0, then 1 again): only through scratchpad tbdodge/tools/run.sh, which plays in
+# a copy of the folder. `screen` = the presented frame.
+#   1 the menu in the middle of the slide, X pressed: "X Realtime" now   2 a dodge in Turn-based
+name tb-dodge-switch
+map DESERT1.MAP
+seed 1
+duration 21
+dude tile 20100 rot 2
+dude hp 300
+
+note 1800 realtime
+axis 2000 LX 32767
+tap +60 B
+axis +100 LX 0
+# the menu 60 ms into the slide
+axis +1300 LX -32767
+tap +60 B
+tap +20 START 40
+axis +20 LX 0
+tap +1400 X
+screen +500
+tap +300 B
+note +1200 turn-based
+axis +200 LX 32767
+tap +60 B
+axis +100 LX 0
+screen +20
+axis +1300 LX -32767
+tap +60 B
+tap +20 START 40
+axis +20 LX 0
+tap +1400 X
+tap +800 B
+note +1200 realtime-again
+axis +200 LX 32767
+tap +60 B
+axis +100 LX 0
+note +1500 end
+
+expect autotest\] start combat=rt
+expect-count 5 \[ACTION/dodge\] n=\d .*cost=0
+expect-count 5 \[ACTION/dodge-end\] n=\d why=done moved=2\.00 dist=2
+expect-count 5 \[ACTION/dodge-end\]
+expect \[FLOW/pause-combat\] value=turn-based by=pause-x
+expect \[FLOW/combat-mode\] mode=turn-based was=realtime why=switch
+expect \[FLOW/pause-combat\] value=realtime by=pause-x
+expect \[FLOW/combat-mode\] mode=realtime was=turn-based why=switch
+expect-not \[ACTION/dodge-refused\]
+expect-not \[COMBAT/tb-begin\]
+expect-not \[FLOW/combat-enter\]
+expect-count 2 autotest\] screen t=
+expect \[FLOW/autotest\] end why=time .* modal=-1

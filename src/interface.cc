@@ -1141,6 +1141,53 @@ static void intface_slot_paint(unsigned char* base, int pitch, bool framed, Obje
     fontSetCurrent(oldFont);
 }
 
+// A quick slot taken off a side strip (count -1, MODS "Combat" Turn-based: a throwable the slot does not throw
+// there): the strip's own picture comes back over its rect -- the HRP piece, stretched into a scratch strip the
+// way sidePanelsDraw paints the window, else the strip's plain black (the window's own fill).
+static void intface_slot_hide(int win, bool isLeading, int x, int y)
+{
+    unsigned char* dest = windowGetBuffer(win);
+    int windowWidth = windowGetWidth(win);
+    int windowHeight = windowGetHeight(win);
+    if (dest == nullptr || windowWidth <= 0 || windowHeight <= 0) {
+        return;
+    }
+    int w = std::min(HEAL_SLOT_W, windowWidth - x);
+    int h = std::min(HEAL_SLOT_H, windowHeight - y);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+
+    unsigned char* strip = (unsigned char*)internal_malloc(windowWidth * windowHeight);
+    if (strip == nullptr) {
+        bufferFill(dest + windowWidth * y + x, w, h, windowWidth, 0);
+        return;
+    }
+    memset(strip, 0, windowWidth * windowHeight);
+
+    char path[COMPAT_MAX_PATH];
+    snprintf(path, sizeof(path), isLeading ? "art\\intrface\\HR_IFACELFT%d.frm" : "art\\intrface\\HR_IFACERHT%d.frm",
+        gInterfaceSidePanelsImageId);
+    Art* image = artLoad(path);
+    if (image != nullptr) {
+        unsigned char* imageData = artGetFrameData(image, 0, 0);
+        int imageWidth = artGetWidth(image, 0, 0);
+        int imageHeight = artGetHeight(image, 0, 0);
+        int width = std::min(imageWidth, windowWidth);
+        if (!gInterfaceSidePanelsExtendFromScreenEdge && isLeading) {
+            imageData += imageWidth - width;
+        }
+        if (gInterfaceSidePanelsExtendFromScreenEdge && !isLeading) {
+            imageData += imageWidth - width;
+        }
+        blitBufferToBufferStretch(imageData, width, imageHeight, imageWidth, strip, windowWidth, windowHeight, windowWidth);
+        internal_free(image);
+    }
+
+    blitBufferToBuffer(strip + windowWidth * y + x, w, h, windowWidth, dest + windowWidth * y + x, windowWidth);
+    internal_free(strip);
+}
+
 // The column both side slots use: 78 px wide (the width the old aimed-part readout set), 4 px off the
 // bar, the slot centred in it -- hugging the bar rather than drifting to the screen edge.
 static int intface_slot_column_x(int stripW, bool rightOfBar)
@@ -1197,6 +1244,19 @@ void intface_update_heal_slot(Object* item, int count, bool armed)
 
     const char* label = (pad & 1) ? "RB" : "T";
 
+    // Hidden (count -1): only out on the side strip -- on the bar itself Turn-based never paints it (above).
+    if (count < 0) {
+        if (intface_side_panel_ok()) {
+            int win = gInterfaceSidePanelsTrailingWindow;
+            int x = intface_slot_column_x(windowGetWidth(win), true);
+            intface_slot_hide(win, false, x, HEAL_SLOT_Y);
+            Rect rect = { x, HEAL_SLOT_Y, x + HEAL_SLOT_W - 1, HEAL_SLOT_Y + HEAL_SLOT_H - 1 };
+            windowRefreshRect(win, &rect);
+        }
+        heal_slot_on_box = false;
+        return;
+    }
+
     if (intface_side_panel_ok()) {
         int win = gInterfaceSidePanelsTrailingWindow;
         int pitch = windowGetWidth(win);
@@ -1242,7 +1302,11 @@ void intface_update_quick_slot_lb(Object* item, int count, bool armed)
     lb_slot_armed = armedNow;
 
     int x = intface_slot_column_x(pitch, false);
-    intface_slot_paint(buffer + pitch * HEAL_SLOT_Y + x, pitch, true, item, count, pad ? "LB" : "H", armed);
+    if (count < 0) {
+        intface_slot_hide(win, true, x, HEAL_SLOT_Y); // hidden: a throwable in Turn-based (see the heal slot)
+    } else {
+        intface_slot_paint(buffer + pitch * HEAL_SLOT_Y + x, pitch, true, item, count, pad ? "LB" : "H", armed);
+    }
     Rect rect = { x, HEAL_SLOT_Y, x + HEAL_SLOT_W - 1, HEAL_SLOT_Y + HEAL_SLOT_H - 1 };
     windowRefreshRect(win, &rect);
 }

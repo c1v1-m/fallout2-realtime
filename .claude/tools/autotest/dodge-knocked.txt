@@ -1,0 +1,39 @@
+# A KNOCKDOWN MID-DODGE TAKES THE BODY (2026-11-30): the i-frames make every hit in the slide a miss but a blast's,
+# and a blast can knock him down -- the fall then owns him (the reaction layer takes the body), the dodge ends
+# why=taken and its i-frames with it, he falls, lies his dwell and gets up; the next dodge works as ever. A knife
+# raider far off makes it a fight. The knockdown is the test one (`sethp ... knock`: what a knockdown hit's commit
+# does to its defender, no damage), 0.08 s into the slide. `screen` = the presented frame:
+#   1 falling (where the dodge left him)   2 lying   3 up again, after the second dodge
+# (The stand-up art takes ~1.5 s: he is on his feet at ~6.2 s. A press while it plays is refused, why=down -- D5.)
+name dodge-knocked
+map DESERT1.MAP
+seed 1
+duration 9
+dude tile 20100 rot 2
+dude stat AG 8
+dude hp 300
+
+spawn 16777455 23300 rot 5 wield 4 hostile
+
+axis 2000 LX 32767
+tap +60 B
+axis +100 LX 0
+sethp 16777216 100 2.15 knock
+screen 2250
+screen 3000
+# up again: dodge left
+axis 6600 LX -32767
+tap +60 B
+axis +100 LX 0
+screen +600
+note +1000 end
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 ang=0 .*cost=3
+expect \[FLOW/test-knockdown\] id=18000
+expect \[ACTION/dodge-end\] n=1 why=taken
+expect \[COMBAT/react\] pid=16777216 id=18000 none->falling
+expect \[COMBAT/react\] pid=16777216 id=18000 standing->none
+expect \[ACTION/dodge\] n=2 ang=180 .*cost=3
+expect \[ACTION/dodge-end\] n=2 why=done moved=2\.00
+expect-not \[WARN/

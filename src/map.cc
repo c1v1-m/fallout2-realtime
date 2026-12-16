@@ -1383,8 +1383,9 @@ int mapHandleTransition()
                 mapSetElevation(gMapTransition.elevation);
                 objectSetRotation(gDude, gMapTransition.rotation, nullptr);
                 // CE (realtime): another floor of the same map loads nothing, so the run he arrived with would stay
-                // (combat_rt_dude_teleported, 2026-11-16 -- frozen mid-stride in the raiders' cave).
-                if (combat_rt_enabled()) {
+                // (combat_rt_dude_teleported, 2026-11-16 -- frozen mid-stride in the raiders' cave), and a dodge slide on.
+                // Turn-based walks and dodges him with the same world layer out of a fight.
+                if (combat_rt_module_active()) {
                     combat_rt_dude_teleported();
                 }
             }

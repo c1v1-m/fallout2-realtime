@@ -1,0 +1,35 @@
+# TURN-BASED: A TURN-BASED MID-FIGHT SAVE LOADS BACK INTO HIS TURN, AND THE PAD PLAYS IT (MODS "Combat" Turn-based, D6,
+# 2026-11-30). Run it right after tb-pad-save, which quick-saved SLOT01 on the dude's turn with 3 AP left (⚠️ that one
+# overwrites build/Release/data/SAVEGAME/SLOT01 -- scratchpad f2tb/tbpadsave.sh keeps the folder's own and puts it
+# back). Loaded in Turn-based, the original's fight resumes on his turn with the AP he saved (combatLoad, [COMBAT/tb-begin]
+# resume=1); the pad's pump is in it from the first frame: the Right hold ends that turn (END TURN, the raider is up),
+# and on his next one, with his 8 AP back, LT locks the raider and RT fires (5 AP, 3 left).
+name tb-pad-load
+map DESERT1.MAP
+loadslot 1
+seed 1
+duration 30
+cfg realtime_combat 0
+
+wait 0 turn 20000
+note +300 resumed-turn
+pad +300 RIGHT 1
+pad +600 RIGHT 0
+wait +0 turn 30000
+axis +200 LT 32767
+axis +600 RT 32767
+axis +150 RT -32768
+wait +100 ready 8000
+axis +200 LT -32768
+note +1500 end
+
+expect \[FLOW/autotest\] loadslot 1 rc=0
+expect \[FLOW/combat-mode\] mode=turn-based .*why=reset
+expect \[COMBAT/tb-begin\] resume=1
+expect \[COMBAT/tb-turn\] round=1 who=DUDE .*ap=3 .*resume=1
+expect \[INPUT/tb-pad\] Right-hold -> end-turn ap=3
+expect \[COMBAT/tb-turn\] round=2 who=DUDE .*ap=8
+expect \[INPUT/tb-pad\] RT -> attack target=\d+ pid=16777455 ok=1 why=lock
+expect \[COMBAT/tb-attack\] who=DUDE .*->pid=16777455 weapon=8 .*ap=5 left=3 rc=0
+expect-not load-handler-failed
+expect-not WARN/autotest\] wait-timeout

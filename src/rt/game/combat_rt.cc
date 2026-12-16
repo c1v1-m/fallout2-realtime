@@ -18,8 +18,10 @@
 #include "game/combatai.h"
 #include "game/config.h"
 #include "game/critter.h"
+#include "game/death_rewind.h"
 #include "game/display.h"
 #include "game/trait.h"
+#include "game/fight_hud.h"
 #include "game/game.h"
 #include "game/game_trace.h"
 #include "game/gdialog.h" // dialog_active, for the post-conversation NPC hold
@@ -2437,6 +2439,114 @@ static float rt_lock_held = 0.0f;
 // Monotonic seconds since combat_rt_init, for event timestamps.
 static float rt_clock = 0.0f;
 
+// --- THE DODGE (2026-11-30, his idea and his pick „postav úskok“) -----------------------------------------
+//
+// AP are the stamina the fight is bought with, and until this the player had nothing to spend them on
+// to DEFEND himself: a bullet is hitscan after the re-aim, walking drains the pool in two or three
+// seconds, and a stimpak heals over three seconds while he stands in the open. So: B with the left stick
+// pushed, in a realtime fight, is a QUICKSTEP that way (Bloodborne's) -- he MOVES, because stepping out
+// of a melee reach, off a bullet's line or out of a blast is the point:
+//   - RT_DODGE_HEXES in RT_DODGE_SECONDS, moved by the free mover's own core (rt_fm_cross: tile
+//     crossing, blockers stop it, the wall slide, the spatial scripts), with free movement on or off;
+//   - the body plays ANIM_DODGE_ANIM (the art critters use on a miss), its frames stepped through the
+//     slide, as a registered sequence of his own: the engine sees him busy exactly as during vanilla's
+//     miss dodge, and the slide ends it;
+//   - for RT_DODGE_IFRAME_SECONDS every attack that commits on him as a HIT is a miss (rt_dodge_filter)
+//     -- ⚠️ A BLAST TOO since 2026-12-02 (his „PROČ NEJDE DOdgenout i výbuch tho?“): it was left out so that
+//     only leaving the radius dodged one; Souls i-frames take an explosion, and so do these -- a grenade, a
+//     rocket, a charge, a trap, a script's blast (actionExplode asks combat_rt_dodge_spares);
+//   - RT_DODGE_AP from the pool, never on credit; refused while he is down, staggered, winding up his
+//     own attack, or out of breath (the movement latch).
+// ⚠️ OUT OF A FIGHT TOO since 2026-12-02 (his „nech mě dodgovat i mimo fight“), and free there, as every
+// step out of a fight is (combat_rt_spend_ap).
+// ⚠️ NEVER IN A TURN-BASED FIGHT (MODS "Combat"): the original has no dodge -- a step there is paid for hex by hex, and
+// B keeps the job it has on his turn. Refused without a sound by the pad's own gate (gpui_b_dodge_stick) and by
+// rt_dodge_start (why=tb), whoever asked; one under way as such a fight begins ends there (combat_rt_tb_fight_begin).
+// Out of a fight it is the same free step in both modes: it runs in combat_rt_update's world half.
+// Facing: towards the LT lock if one is held, otherwise unchanged -- a sidestep, not a run.
+#define RT_DODGE_HEXES 2.0f
+#define RT_DODGE_SECONDS 0.25f
+#define RT_DODGE_IFRAME_SECONDS 0.3f
+#define RT_DODGE_AP 3 // 2 until 2026-12-16 (his "3 AP": AC already dodges passively)
+// How long the art may take to show after the registration before "not dodging" means the body was taken.
+#define RT_DODGE_START_GRACE 0.12f
+// A request older than this was made before a frame that never ran (a screen, a frozen world): dropped.
+#define RT_DODGE_REQUEST_STALE_MS 250u
+
+static bool rt_dodge_enabled = true; // MODS "Dodge", cfg dodge (his setting: on)
+static bool rt_dodge_req = false; // asked for (B + stick, or the keyboard's D) and not yet acted on
+static float rt_dodge_req_x = 0.0f; // the stick, screen space (y grows downward)
+static float rt_dodge_req_y = 0.0f;
+static bool rt_dodge_req_key = false; // from the keyboard: the arrows are read when it is acted on
+static unsigned int rt_dodge_req_at = 0;
+static bool rt_dodge_active = false; // the slide is running
+static float rt_dodge_t0 = -1000.0f; // rt_clock it started: the slide and the i-frames run from here
+static bool rt_dodge_broken = false; // a knockdown, a stagger or a script took the body: i-frames over
+static float rt_dodge_dx = 0.0f; // unit screen direction of the slide
+static float rt_dodge_dy = 0.0f;
+static float rt_dodge_hex_px = 32.0f; // screen pixels one hex is along that direction
+static float rt_dodge_done = 0.0f; // hexes of the slide pushed so far
+static int rt_dodge_from_tile = -1;
+// The slide ran into something: it moves no further, but the dodge itself -- the pose, its hold on the body,
+// its i-frames -- runs its full length, as a roll into a wall still is a roll (a one-frame twitch otherwise).
+static bool rt_dodge_stopped = false;
+// Frames the slide has run past RT_DODGE_SECONDS to cover the distance a long frame cut short (rt_dodge_tick); a
+// bound, as each such frame moves a capped cell's push and two hexes need six at the most.
+#define RT_DODGE_OVERRUN_FRAMES 8
+static int rt_dodge_overrun = 0;
+// ⚠️ "FACING UNCHANGED" MEANS THE FACING BEFORE THE STICK MOVED. The stick is pushed a frame or two ahead of B,
+// and in that frame the walk already turns him to the stick -- every dodge from a stand came out facing its own
+// way: a short run, not a sidestep. So the facing he had while the stick rested is kept (combat_rt_poll_gamepad
+// takes it the frame the stick leaves its rest), and a dodge pressed within RT_DODGE_FACE_GRACE of that push
+// turns him back to it. Walked longer than that, he is facing where he was going, and that is kept.
+#define RT_DODGE_FACE_GRACE 0.25f
+static float rt_stick_moved_since = -1.0f; // rt_clock the stick left its rest; -1 while it rests
+static int rt_stick_rest_rot = -1;
+static int rt_dodge_serial = 0; // dodges this session, for the trace
+
+// THE PERFECT DODGE (2026-12-14, his „Ano, postav“): the perk PERK_PERFECT_DODGE. An attack that would have hit him
+// in the first RT_PERFECT_DODGE_SECONDS of a dodge slows the world for RT_PERFECT_SLOW_MS of real time and gives the
+// dodge's AP back, once per dodge. The whole world slows at one rate, through combat_rt_update's dt and the
+// animations' own clock (combat_rt_world_rate) -- never through compute_tpf, which only reaches what starts later.
+#define RT_PERFECT_DODGE_SECONDS 0.15f
+#define RT_PERFECT_SLOW_MS 600u
+#define RT_PERFECT_SLOW_OUT_MS 150u // the last of it, easing back to full speed
+#define RT_PERFECT_SLOW_RATE 0.4f
+static int rt_dodge_paid = 0; // the AP the last dodge took (0 out of a fight)
+static int rt_perfect_serial = -1; // the last dodge that was a perfect one
+static bool rt_perfect_slow = false;
+static unsigned int rt_perfect_slow_at = 0; // get_time()
+
+static float rt_perfect_rate()
+{
+    if (!rt_perfect_slow) {
+        return 1.0f;
+    }
+    unsigned int ms = get_time() - rt_perfect_slow_at;
+    if (ms >= RT_PERFECT_SLOW_MS) {
+        rt_perfect_slow = false;
+        return 1.0f;
+    }
+    unsigned int left = RT_PERFECT_SLOW_MS - ms;
+    if (left >= RT_PERFECT_SLOW_OUT_MS) {
+        return RT_PERFECT_SLOW_RATE;
+    }
+    return 1.0f - (1.0f - RT_PERFECT_SLOW_RATE) * (float)left / (float)RT_PERFECT_SLOW_OUT_MS;
+}
+
+// The slide owns his body: nothing else moves or poses him until it ends.
+static bool rt_dodge_owns_body()
+{
+    return rt_dodge_active;
+}
+
+// Attacks committing on him now miss, blasts included.
+static bool rt_dodge_iframes_on()
+{
+    return rt_dodge_t0 > -999.0f && !rt_dodge_broken && rt_clock >= rt_dodge_t0
+        && rt_clock - rt_dodge_t0 <= RT_DODGE_IFRAME_SECONDS;
+}
+
 // ⚠️ A STIMPAK HEALS OVER TIME IN A FIGHT (2026-10-19, "přijde mi že jsem ho mohl spamovat a vyléčit se
 // na max"; his picks "Léčení postupně" and then "Sčítají se, větší = rychlejší"). trace_2026-10-19_204959
 // went 36 -> 71 HP in under two seconds: five stimpaks, every one taken on the floor or while getting
@@ -3081,8 +3191,15 @@ static Object* rt_nearest_seen_player_side(Object* npc, int maxDist)
 // Whether an object is currently a tracked actor flagged hostile to the dude.
 // False for anything not in the registry. Used to gate click-to-attack so only
 // hostiles are attacked and peaceful NPCs route to normal interaction.
+static bool rt_tb_hostile(Object* critter);
+
 static bool rt_is_hostile(Object* obj)
 {
+    // Turn-based (MODS "Combat"): the registry does not run, the original says who is fighting him.
+    if (!rt_realtime) {
+        return rt_tb_hostile(obj);
+    }
+
     for (int i = 0; i < rt_actor_count; i++) {
         if (rt_actors[i].obj == obj) {
             return rt_actors[i].hostile;
@@ -4599,6 +4716,13 @@ static bool rt_is_cancelable_reaction(Object* critter)
         return false;
     }
 
+    // ⚠️ THE DUDE'S OWN DODGE WEARS THE SAME ART, AND IT IS NOT A REACTION. While its slide runs it owns
+    // him: a move does not cut it, his attack waits for it, and an enemy does not hold its swing as for a
+    // flinch -- its blow meets the dodge's i-frames at the commit (rt_dodge_filter).
+    if (critter == obj_dude && rt_dodge_owns_body()) {
+        return false;
+    }
+
     int anim = FID_ANIM_TYPE(critter->fid);
     return anim == ANIM_HIT_FROM_FRONT
         || anim == ANIM_HIT_FROM_BACK
@@ -4754,7 +4878,9 @@ static void rt_update_flinch_state(Object* o, float dt)
     // threshold -- 0 immunity windows in the trace). Dodge is a pure cosmetic miss reaction, so
     // once the window opens action_suppress_miss_dodge drops it too and the player can act.
     int anim = FID_ANIM_TYPE(o->fid);
-    if (anim == ANIM_HIT_FROM_FRONT || anim == ANIM_HIT_FROM_BACK || anim == ANIM_DODGE_ANIM) {
+    // (His own dodge is not a miss the enemies landed on him: it does not count toward the stunlock.)
+    bool ownDodge = o == obj_dude && rt_dodge_owns_body();
+    if (!ownDodge && (anim == ANIM_HIT_FROM_FRONT || anim == ANIM_HIT_FROM_BACK || anim == ANIM_DODGE_ANIM)) {
         *accum += dt;
         if (*accum >= rt_flinch_threshold(o)) {
             float recov = rt_flinch_recovery(o);
@@ -7299,6 +7425,8 @@ static int rt_fight_restore_count = 0;
 // 'RTSQ' -- SQUAD COMMAND (2026-11-12): each companion's hold fire and weapon pick, by object id. Not 'RTQS' (the
 // quick slots) backwards by accident: a tag of its own. Written before RTPB, which must stay the last section.
 #define RT_SAVE_SQUAD_TAG 0x52545351
+// 'RTPK' -- the rank of Perfect Dodge, our own perk (2026-12-14): the original's perk table in a save has no room for it
+#define RT_SAVE_PERK_TAG 0x5254504B
 #define RT_SQUAD_HEADER_BYTES 8 // count, record size
 #define RT_SQUAD_RECORD_BYTES 12 // id, flags, weapon pid
 #define RT_SQUAD_FLAG_HOLD_FIRE 0x01
@@ -7480,14 +7608,76 @@ static void rt_fled_put(int map, int elevation, int pid, int id, unsigned int no
     rt_fled[slot].flags = 0;
 }
 
+// The dude or one of his companions -- by pointer alone: an original fight's whoHitMe and last target are never
+// read through here.
+static bool rt_tb_player_side(Object* obj)
+{
+    if (obj == NULL) {
+        return false;
+    }
+    if (obj == obj_dude) {
+        return true;
+    }
+    std::vector<Object*> members = get_all_party_members_objects(true);
+    for (Object* member : members) {
+        if (member == obj) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// RTFH from a TURN-BASED save (MODS "Combat"). The original keeps its fight in its own block, which only a
+// Turn-based load reads: a Realtime load reads it past (combatLoad's rescue) and NULLs every whoHitMe
+// (_map_fix_critter_combat_data), so a mid-fight Turn-based save came back in Realtime with its enemies standing
+// beside him, neutral (review 2026-11-30). The same records, then, from the original's fight: each of its
+// combatants against the dude's side -- hit by him or a companion (a seed, as realtime's), or one whose last
+// attack went at them (fighting, as realtime's chasers). Party, the dude's team, corpses, hidden critters and
+// those that only fought each other (an encounter's two groups: RTTF's) are left out. A Turn-based load reads
+// RTFH past (rt_fight_section_read), so in Turn-based these records change nothing.
+static int rt_fight_collect_tb(RtFightRestore* out, int max)
+{
+    int n = 0;
+    for (Object* obj = obj_find_first_at(map_elevation); obj != NULL && n < max; obj = obj_find_next_at()) {
+        if (obj == obj_dude || !rt_is_critter(obj) || critter_is_dead(obj) || (obj->flags & OBJECT_HIDDEN) != 0
+            || !combat_tb_in_fight(obj) || isPartyMember(obj)
+            || obj->data.critter.combat.team == obj_dude->data.critter.combat.team) {
+            continue;
+        }
+        int flags = 0;
+        if (rt_tb_player_side(obj->data.critter.combat.whoHitMe)) {
+            flags |= RT_FIGHT_SEED;
+        }
+        if (rt_tb_player_side(aiInfoGetLastTarget(obj))) {
+            flags |= RT_FIGHT_ACTIVE;
+        }
+        if (flags == 0) {
+            continue;
+        }
+        out[n].pid = obj->pid;
+        out[n].id = obj->id;
+        out[n].elevation = obj->elevation;
+        out[n].flags = flags;
+        out[n].ap = -1; // the original's AP are a turn's, not a pool: the load gives it realtime's own
+        n++;
+    }
+    return n;
+}
+
 // RTFH's records: this floor's registry, hostile to the dude AND with a reason (RT_FIGHT_*). Hostile by the
 // aggro spread alone -- it watched, it never fought -- is left out and comes back neutral, as everyone did
 // before this section existed (its seed, restored, may recruit it again on the first build). Party, the
 // dude's team, corpses, hidden critters and NPC-vs-NPC fighters (engine_target) are never written.
 static int rt_fight_collect(RtFightRestore* out, int max)
 {
-    // Realtime's fight only (MODS "Combat"): a Turn-based save keeps its fight in the original's own block.
-    if (!combat_rt_enabled() || obj_dude == NULL || rt_map_exit_committed || rt_cur_map_index() < 0) {
+    if (obj_dude == NULL || rt_map_exit_committed || rt_cur_map_index() < 0) {
+        return 0;
+    }
+    // A Turn-based save: realtime's registry does not run there -- the original's fight is what there is.
+    if (combat_rt_tb_fight()) {
+        return rt_fight_collect_tb(out, max);
+    }
+    if (!combat_rt_enabled()) {
         return 0;
     }
     int n = 0;
@@ -7702,9 +7892,11 @@ static Object* rt_team_fight_member(int team, int elevation, bool free)
 
 void combat_rt_note_team_fight(Object* attackerTeam, Object* defenderTeam)
 {
-    // Realtime's only (MODS "Combat"): Turn-based fights the encounter at once the original way (the request
-    // wmSetupRandomEncounter makes reaches _combat_begin and its _caiTeamCombatInit), and RTTF is realtime's.
-    if (!combat_rt_enabled() || attackerTeam == NULL || defenderTeam == NULL
+    // Kept in Turn-based too (MODS "Combat"), though it fights the encounter at once the original way (the
+    // request wmSetupRandomEncounter makes reaches _combat_begin and its _caiTeamCombatInit): only so a save
+    // made there carries RTTF for a Realtime load, which re-arms the two groups as after a Realtime save. A
+    // Turn-based load reads the section past and its re-arm is realtime's (combat_rt_rearm_team_fight).
+    if (!combat_rt_module_active() || attackerTeam == NULL || defenderTeam == NULL
         || attackerTeam == obj_dude || defenderTeam == obj_dude) {
         return;
     }
@@ -7869,10 +8061,10 @@ int combat_rt_medic_optout_save(DB_FILE* stream)
         return -1;
     }
 
-    // (A) RTFH -- who was fighting the dude (rt_fight_collect). ALWAYS written, empty when nobody was or in
-    // turn-based mode, so the layout never depends on the mode or the moment. The registry pointers are
-    // valid here: a game save keeps the map loaded (_map_save_in_game(false)) and _obj_save_obj puts every
-    // whoHitMe back after writing its cid.
+    // (A) RTFH -- who was fighting the dude (rt_fight_collect; in Turn-based, the original fight's combatants
+    // against him). ALWAYS written, empty when nobody was, so the layout never depends on the mode or the
+    // moment. The registry pointers are valid here: a game save keeps the map loaded
+    // (_map_save_in_game(false)) and _obj_save_obj puts every whoHitMe back after writing its cid.
     RtFightRestore fight[RT_MAX_ACTORS];
     int fightCount = rt_fight_collect(fight, RT_MAX_ACTORS);
     if (db_fwriteInt(stream, RT_SAVE_FIGHT_TAG) == -1
@@ -7957,6 +8149,14 @@ int combat_rt_medic_optout_save(DB_FILE* stream)
             }
         }
         trace_event(TRACE_STATE, "squad-save", "n=%d", rt_squad_pref_count);
+    }
+
+    // (C3) RTPK -- Perfect Dodge's rank. Before RTPB, which must stay the last section.
+    if (db_fwriteInt(stream, RT_SAVE_PERK_TAG) == -1
+        || db_fwriteInt(stream, RT_SAVE_SECTION_VERSION) == -1
+        || db_fwriteInt(stream, 4) == -1
+        || db_fwriteInt(stream, perk_level(PERK_PERFECT_DODGE)) == -1) {
+        return -1;
     }
 
     // (D) RTPB -- every companion, whole (partyMembersBackupWrite): what brings back one the map file lost
@@ -8102,6 +8302,11 @@ int combat_rt_medic_optout_load(DB_FILE* stream)
                 used = partyMembersBackupRead(stream, secLen);
             } else if (secTag == RT_SAVE_SQUAD_TAG) {
                 used = rt_squad_section_read(stream, secLen);
+            } else if (secTag == RT_SAVE_PERK_TAG && secLen >= 4) {
+                int rank = 0; // perksLoad, earlier in the load, left it at 0
+                used = rt_save_read_int(stream, &rank) ? 4 : -1;
+                perkSetDudeRank(PERK_PERFECT_DODGE, rank == 1 ? 1 : 0);
+                trace_event(TRACE_STATE, "perfect-dodge-restore", "rank=%d", rank);
             }
 #endif
         }
@@ -8741,6 +8946,8 @@ static void rt_idle_look_around(RtActor* a, Object* npc, Object* tgt)
 
     static const int steps[4] = { -2, -1, 1, 2 };
     int rotation = (npc->rotation + steps[roll_random(0, 3)] + ROTATION_COUNT) % ROTATION_COUNT;
+    trace_event(TRACE_FLOW, "look-around", "id=%d pid=%d rot=%d->%d dist=%d t=%.2f", npc->id, npc->pid, npc->rotation, rotation,
+        obj_dist(npc, tgt), rt_clock);
     rt_look_set_rotation(npc, rotation);
     a->look_next_at = rt_clock + 2.5f + roll_random(0, 25) * 0.1f;
 }
@@ -10016,6 +10223,17 @@ static bool rt_fm_last_run = false;
 static float rt_fm_x = 0.0f; // sub-pixel position, of which obj->x/y is the rounded shadow
 static float rt_fm_y = 0.0f;
 static float rt_fm_frame = 0.0f; // walk-cycle accumulator, in frames
+
+// BACKING OFF FROM THE LOCK (2026-12-16, his „když mířím a jdu dozadu, tak chci aby při chůzi koukal na enemyho
+// čelně“, variant A of two -- A the walk played backwards, B a moonwalk (the walk forwards, the body sliding back):
+// „A“; and „couvání pomalejší“). With a lock on someone and the stick pushed away from them -- more than
+// RT_FM_BACK_ENTER_DEG off the line to them, until it comes back under RT_FM_BACK_LEAVE_DEG -- he keeps facing them,
+// his walk runs backwards, never a run, at RT_FM_BACK_SPEED of a walk (the legs slowed with it, so they stay on the
+// ground). Toward or past them he walks as before, turning with the stick. Free movement only (rt_fm_drive).
+#define RT_FM_BACK_SPEED 0.7f
+#define RT_FM_BACK_ENTER_DEG 110.0f
+#define RT_FM_BACK_LEAVE_DEG 90.0f
+static bool rt_fm_backing = false;
 // rt_clock since which the stick has been pushing the body nowhere (boxed in, or into a wall dead on);
 // -1 while it moves. See the stand rule in rt_fm_drive.
 static float rt_fm_boxed_since = -1.0f;
@@ -10087,6 +10305,122 @@ static int rt_fm_facing_for(float angle)
     return rt_hex_ccw[best];
 }
 
+// THE MOVEMENT CORE: one frame's push of (*mx, *my) pixels from rt_fm_x/y. Crosses at most one cell
+// (the exact neighbour, else either axis alone -- the wall slide), stops at anything that blocks, and
+// leaves the body inside its own cell in *nx/*ny (pixels from the tile it ends on). The push is capped
+// in place, so the caller sees what was really asked. Returns the tile it crossed into, or -1: the
+// caller fires the spatial scripts with it, LAST (see the end of rt_fm_drive).
+// Factored out of rt_fm_drive unchanged (2026-11-30) so the dodge (rt_dodge_tick) moves the body
+// through the very same crossing, blocking and wall rules as a walk does.
+static int rt_fm_cross(float* mx, float* my, float* nx, float* ny, float angle, Rect* dirty, bool* haveDirty)
+{
+    Rect r;
+    float ci;
+    float cj;
+
+    // One cell per frame, whatever dt says. A frame spike (a load, a menu, a breakpoint) must not
+    // teleport the body through a wall the crossing test below never gets to see.
+    float step = sqrtf(*mx * *mx + *my * *my);
+    if (step > RT_FM_MAX_STEP_PX) {
+        *mx *= RT_FM_MAX_STEP_PX / step;
+        *my *= RT_FM_MAX_STEP_PX / step;
+    }
+
+    *nx = rt_fm_x + *mx;
+    *ny = rt_fm_y + *my;
+
+    // ⚠️⚠️ SPATIAL SCRIPTS. Set when this frame moves him to a new tile, and fired at the very END of
+    // rt_fm_drive -- see the note there. THE BUG IT FIXES IS NOT SMALL: spatial scripts are
+    // triggered from exactly ONE place in the engine, anim_bk, immediately after object_move changes
+    // a tile. Free movement never goes through object_move -- it re-anchors obj->tile itself -- so
+    // from the moment it was switched on, NOT ONE SPATIAL SCRIPT IN THE GAME HAD FIRED. Triggers,
+    // ambushes, cutscene hexes, and the Glow elevator, which is a spatial script and not a door at
+    // all: the script (ELEV6.INT, disassembled) is "if script_action == 2 (SPATIAL) and source is
+    // the dude, metarule(ELEVATOR)". Pressing A on the elevator door only ever animated the door,
+    // which is exactly what he saw, over and over: "zase zavře dveře".
+    int spatialTile = -1;
+
+    rt_fm_cell(*nx, *ny, &ci, &cj);
+
+    // ⚠️ FLOOR, NOT ROUND. The cell is [-0.5, +0.5): a crossing leaves a residual of exactly -0.5 on
+    // that axis, and rounding (which goes away from zero) would read that as "you are a cell to the
+    // WEST now" and send the body straight back -- a ping-pong across every boundary it touches.
+    int di = (int)floorf(ci + 0.5f);
+    int dj = (int)floorf(cj + 0.5f);
+
+    if (di != 0 || dj != 0) {
+        // The exact neighbour first -- a diagonal is ONE step, and walking it as E-then-NW would
+        // test the corner tile and refuse a gap that is actually open. Then each axis ALONE, and
+        // that fallback is the whole of wall sliding: push south-west into a wall that only blocks
+        // the south-east axis and the west half of the push still goes through, so you slide along
+        // the wall instead of sticking to it.
+        int tries[3][2] = { { di, dj }, { di, 0 }, { 0, dj } };
+        bool crossed = false;
+
+        for (int t = 0; t < 3 && !crossed; t++) {
+            int ai = tries[t][0];
+            int aj = tries[t][1];
+            if (ai == 0 && aj == 0) {
+                continue;
+            }
+
+            int rot = rt_fm_rot(ai, aj);
+            if (rot < 0) {
+                continue;
+            }
+
+            int dest = tile_num_in_direction(obj_dude->tile, rot, 1);
+            if (!hexGridTileIsValid(dest) || obj_blocking_at(obj_dude, dest, map_elevation) != NULL) {
+                continue;
+            }
+
+            obj_move_to_tile(obj_dude, dest, map_elevation, &r);
+            *dirty = r;
+            *haveDirty = true;
+
+            *nx -= (float)off_tile[0][rot];
+            *ny -= (float)off_tile[1][rot];
+            crossed = true;
+            spatialTile = dest;
+        }
+
+        // Nothing at all got through: the body is jammed into a corner. Rate-limited, because a
+        // held stick would otherwise log it sixty times a second -- and it is the signature to
+        // grep for if he reports being stuck on something he should have slid past.
+        if (!crossed) {
+            // ⚠️ A stamp ahead of the clock is from before a load (rt_clock starts again at 0): expired.
+            static float rt_fm_blocked_traced = -1.0f;
+            if (rt_clock - rt_fm_blocked_traced >= 0.5f || rt_fm_blocked_traced > rt_clock) {
+                rt_fm_blocked_traced = rt_clock;
+                int rot = rt_fm_rot(di, dj);
+                Object* blocker = rot >= 0
+                    ? obj_blocking_at(obj_dude, tile_num_in_direction(obj_dude->tile, rot, 1), map_elevation)
+                    : NULL;
+                trace_event(TRACE_INPUT, "fm-stuck", "di=%d dj=%d rot=%d tile=%d blockerPid=%d ang=%.0f t=%.2f",
+                    di, dj, rot, obj_dude->tile, blocker != NULL ? blocker->pid : -1, angle, rt_clock);
+            }
+        }
+    }
+
+    // Always: the body may never end a frame outside its own cell, whether it crossed, slid or was
+    // stopped dead. Pressed against a wall it sits at the boundary -- half a tile out, which is the
+    // sprite standing against the wall rather than inside it.
+    rt_fm_cell(*nx, *ny, &ci, &cj);
+    if (ci > 0.4999f) {
+        ci = 0.4999f;
+    } else if (ci < -0.5f) {
+        ci = -0.5f;
+    }
+    if (cj > 0.4999f) {
+        cj = 0.4999f;
+    } else if (cj < -0.5f) {
+        cj = -0.5f;
+    }
+    rt_fm_pixels(ci, cj, nx, ny);
+
+    return spatialTile;
+}
+
 // Stop driving and stand where the body stands. ⚠️ NOT dude_stand: that re-centres him on his tile,
 // which is the whole class of snap this mode exists to remove.
 static void rt_fm_release()
@@ -10099,6 +10433,7 @@ static void rt_fm_release()
     rt_stick_active = false;
     rt_fm_frame = 0.0f;
     rt_fm_boxed_since = -1.0f;
+    rt_fm_backing = false;
     rt_move_stuck_since = -1.0f; // input released: nothing is being refused any more
 
     if (obj_dude == NULL) {
@@ -10119,13 +10454,44 @@ static void rt_fm_release()
     tile_refresh_rect(&r, obj_dude->elevation);
 }
 
+// THE DODGE ENDED FROM OUTSIDE, WHOLE: the slide, its pose, a request not yet acted on and its i-frames. Two callers: he
+// is put down elsewhere on the map (combat_rt_dude_teleported), or a Turn-based fight begins (combat_rt_tb_fight_begin).
+//
+// ⚠️ A DODGE WHOSE SLIDE CARRIED HIM ONTO THE EXIT GRID ENDS WITH THE MOVE -- ITS POSE TOO (review 2026-11-30). A plain
+// reg_anim_clear cannot end that pose: it is a PRIORITIZED sequence of his own (rt_dodge_register), and with the slide
+// gone nothing stepped or ended it -- it played on at its bound, a frame per half second, the dude frozen in the duck
+// on the new floor and busy to everything (the prompt, the heal's jab) for ~3.5 s. Cut as the slide's own end cuts it,
+// whatever frame it is on -- or before its first one shows (the old picture is still on him then) -- but not what took
+// the body from it since (a blast's knockdown, landed this frame): that one is not ours to end.
+static void rt_dodge_drop(const char* why)
+{
+    if (rt_dodge_active) {
+        for (int guard = 0; guard < 4
+             && (FID_ANIM_TYPE(obj_dude->fid) == ANIM_DODGE_ANIM || rt_clock - rt_dodge_t0 < RT_DODGE_START_GRACE)
+             && anim_busy_blocking(obj_dude) != 0 && anim_cut_pending(obj_dude) == 0;
+             guard++) {
+        }
+        trace_event(TRACE_ACTION, "dodge-end", "n=%d why=%s moved=%.2f tile=%d elev=%d now=%d busy=%d t=%.2f",
+            rt_dodge_serial, why, rt_dodge_done, obj_dude->tile, obj_dude->elevation, FID_ANIM_TYPE(obj_dude->fid),
+            anim_busy_blocking(obj_dude), rt_clock);
+    }
+    // ...and the i-frames of one whose slide is over already: they are timed on rt_clock, which a Turn-based fight stops.
+    rt_dodge_active = false;
+    rt_dodge_req = false;
+    rt_dodge_stopped = false;
+    rt_dodge_t0 = -1000.0f;
+    rt_dodge_broken = false;
+}
+
 // ⚠️ THE DUDE PUT DOWN ELSEWHERE ON THE SAME MAP STANDS, AND FREE MOVEMENT STARTS AFRESH (Fallout 2 Realtime 2026-11-16,
 // „když uteču do jeskyně tak se moje postava zastaví a bugne se“). An exit grid to another floor of the SAME map (the
 // raiders' encounter CAVE1: the cave mouth on floor 0 leads to floor 1) loads nothing -- mapHandleTransition just moves
 // him -- so the run he made it there with stayed: the RUNNING picture, the run registered on the old floor, his
 // sub-tile offset (x=22 y=4 carried across, trace_2026-11-16_210603 s=1637.59) and free movement's own state. He stood
 // frozen in mid-stride (every heartbeat anim=19) and the stick could not move him. Called from mapHandleTransition
-// right after the move; harmless after a real map load.
+// right after the move, harmless after a real map load -- and since 2026-12-14 after an elevator's ride to another floor
+// of the same map too (scripts.cc, scriptsHandleRequests), in both combat modes: the world layer walks him in either --
+// and, in the middle of a dodge only, after a script's move_to / critter_attempt_placement (interpreter_extra.cc).
 void combat_rt_dude_teleported()
 {
     if (obj_dude == NULL) {
@@ -10139,6 +10505,11 @@ void combat_rt_dude_teleported()
     rt_map_exit_committed = false;
     rt_map_exit_armed = false;
     rt_map_exit_scripted = false;
+
+    // Neither a dodge nor a request for one nor its i-frames carry over to the floor he arrives on -- nor the spot free
+    // movement last left him at: the same tile number on another floor would hand it back (combat_rt_dude_rest_offset).
+    rt_fm_rest_tile = -1;
+    rt_dodge_drop("teleported");
 
     reg_anim_clear(obj_dude);
     bool wasDriving = rt_fm_active;
@@ -10165,6 +10536,40 @@ void combat_rt_dude_teleported()
     tile_refresh_rect(&r, obj_dude->elevation);
     trace_event(TRACE_FLOW, "dude-teleported", "tile=%d elev=%d anim=%d driving=%d held=%d t=%.2f", obj_dude->tile,
         obj_dude->elevation, anim, wasDriving ? 1 : 0, wasHeld ? 1 : 0, rt_clock);
+}
+
+static bool rt_lock_cand_has(Object* obj);
+
+// Backing off from the lock (rt_fm_backing above): true, with the rotation that faces the locked target, while the
+// stick's angle points away from it.
+static bool rt_fm_backpedal_rot(float angle, int* rot)
+{
+    bool want = false;
+    Object* lock = rt_lock_target;
+    if (lock != NULL && rt_lock_cand_has(lock) && !critter_is_dead(lock) && lock->elevation == obj_dude->elevation
+        && lock->tile != obj_dude->tile) {
+        int ax, ay, bx, by;
+        if (tile_coord(obj_dude->tile, &ax, &ay, obj_dude->elevation) == 0
+            && tile_coord(lock->tile, &bx, &by, lock->elevation) == 0) {
+            float tx = (float)((bx + lock->x) - (ax + obj_dude->x));
+            float ty = (float)((by + lock->y) - (ay + obj_dude->y));
+            float toward = atan2f(-ty, tx) * 57.2957795f;
+            float d = fmodf(angle - toward + 540.0f, 360.0f) - 180.0f;
+            if (d < 0.0f) {
+                d = -d;
+            }
+            want = d >= (rt_fm_backing ? RT_FM_BACK_LEAVE_DEG : RT_FM_BACK_ENTER_DEG);
+            if (want) {
+                *rot = tile_dir(obj_dude->tile, lock->tile);
+            }
+        }
+    }
+    if (want != rt_fm_backing) {
+        trace_event(TRACE_FLOW, "fm-backpedal", "on=%d target=%d t=%.2f", want ? 1 : 0,
+            lock != NULL ? lock->pid : -1, rt_clock);
+        rt_fm_backing = want;
+    }
+    return want;
 }
 
 // One frame of free movement along `angle`.
@@ -10268,6 +10673,11 @@ static void rt_fm_drive(float angle, bool run, float dt)
     rt_cancel_flinch_for_move(obj_dude);
     rt_move_input_age = 0.0f;
 
+    int backRot = -1;
+    bool backing = rt_fm_backpedal_rot(angle, &backRot);
+    if (backing) {
+        run = false; // a backpedal is a walk
+    }
     int anim = run ? ANIM_RUNNING : ANIM_WALK;
     if (run) {
         rt_run_drops_sneak("free"); // vanilla: a run ends Sneak (Silent Running excepted)
@@ -10278,6 +10688,10 @@ static void rt_fm_drive(float angle, bool run, float dt)
     anim_move_speed(obj_dude, anim, &tps, &fps);
     if (tps <= 0.0f) {
         return; // art we cannot measure: leave the body alone rather than guess a speed
+    }
+    if (backing) {
+        tps *= RT_FM_BACK_SPEED;
+        fps *= RT_FM_BACK_SPEED;
     }
 
     // Re-sync if anything else moved him (a cut walk, a knockback, a map load). Our float position
@@ -10311,109 +10725,13 @@ static void rt_fm_drive(float angle, bool run, float dt)
     float mx = dx * pxPerSec * dt;
     float my = dy * pxPerSec * dt;
 
-    // One cell per frame, whatever dt says. A frame spike (a load, a menu, a breakpoint) must not
-    // teleport the body through a wall the crossing test below never gets to see.
-    float step = sqrtf(mx * mx + my * my);
-    if (step > RT_FM_MAX_STEP_PX) {
-        mx *= RT_FM_MAX_STEP_PX / step;
-        my *= RT_FM_MAX_STEP_PX / step;
-    }
-
-    float nx = rt_fm_x + mx;
-    float ny = rt_fm_y + my;
-
     Rect dirty;
     bool haveDirty = false;
     Rect r;
 
-    // ⚠️⚠️ SPATIAL SCRIPTS. Set when this frame moves him to a new tile, and fired at the very END of
-    // this function -- see the note there. THE BUG IT FIXES IS NOT SMALL: spatial scripts are
-    // triggered from exactly ONE place in the engine, anim_bk, immediately after object_move changes
-    // a tile. Free movement never goes through object_move -- it re-anchors obj->tile itself -- so
-    // from the moment it was switched on, NOT ONE SPATIAL SCRIPT IN THE GAME HAD FIRED. Triggers,
-    // ambushes, cutscene hexes, and the Glow elevator, which is a spatial script and not a door at
-    // all: the script (ELEV6.INT, disassembled) is "if script_action == 2 (SPATIAL) and source is
-    // the dude, metarule(ELEVATOR)". Pressing A on the elevator door only ever animated the door,
-    // which is exactly what he saw, over and over: "zase zavře dveře".
-    int spatialTile = -1;
-
-    rt_fm_cell(nx, ny, &ci, &cj);
-
-    // ⚠️ FLOOR, NOT ROUND. The cell is [-0.5, +0.5): a crossing leaves a residual of exactly -0.5 on
-    // that axis, and rounding (which goes away from zero) would read that as "you are a cell to the
-    // WEST now" and send the body straight back -- a ping-pong across every boundary it touches.
-    int di = (int)floorf(ci + 0.5f);
-    int dj = (int)floorf(cj + 0.5f);
-
-    if (di != 0 || dj != 0) {
-        // The exact neighbour first -- a diagonal is ONE step, and walking it as E-then-NW would
-        // test the corner tile and refuse a gap that is actually open. Then each axis ALONE, and
-        // that fallback is the whole of wall sliding: push south-west into a wall that only blocks
-        // the south-east axis and the west half of the push still goes through, so you slide along
-        // the wall instead of sticking to it.
-        int tries[3][2] = { { di, dj }, { di, 0 }, { 0, dj } };
-        bool crossed = false;
-
-        for (int t = 0; t < 3 && !crossed; t++) {
-            int ai = tries[t][0];
-            int aj = tries[t][1];
-            if (ai == 0 && aj == 0) {
-                continue;
-            }
-
-            int rot = rt_fm_rot(ai, aj);
-            if (rot < 0) {
-                continue;
-            }
-
-            int dest = tile_num_in_direction(obj_dude->tile, rot, 1);
-            if (!hexGridTileIsValid(dest) || obj_blocking_at(obj_dude, dest, map_elevation) != NULL) {
-                continue;
-            }
-
-            obj_move_to_tile(obj_dude, dest, map_elevation, &r);
-            dirty = r;
-            haveDirty = true;
-
-            nx -= (float)off_tile[0][rot];
-            ny -= (float)off_tile[1][rot];
-            crossed = true;
-            spatialTile = dest;
-        }
-
-        // Nothing at all got through: the body is jammed into a corner. Rate-limited, because a
-        // held stick would otherwise log it sixty times a second -- and it is the signature to
-        // grep for if he reports being stuck on something he should have slid past.
-        if (!crossed) {
-            // ⚠️ A stamp ahead of the clock is from before a load (rt_clock starts again at 0): expired.
-            static float rt_fm_blocked_traced = -1.0f;
-            if (rt_clock - rt_fm_blocked_traced >= 0.5f || rt_fm_blocked_traced > rt_clock) {
-                rt_fm_blocked_traced = rt_clock;
-                int rot = rt_fm_rot(di, dj);
-                Object* blocker = rot >= 0
-                    ? obj_blocking_at(obj_dude, tile_num_in_direction(obj_dude->tile, rot, 1), map_elevation)
-                    : NULL;
-                trace_event(TRACE_INPUT, "fm-stuck", "di=%d dj=%d rot=%d tile=%d blockerPid=%d ang=%.0f t=%.2f",
-                    di, dj, rot, obj_dude->tile, blocker != NULL ? blocker->pid : -1, angle, rt_clock);
-            }
-        }
-    }
-
-    // Always: the body may never end a frame outside its own cell, whether it crossed, slid or was
-    // stopped dead. Pressed against a wall it sits at the boundary -- half a tile out, which is the
-    // sprite standing against the wall rather than inside it.
-    rt_fm_cell(nx, ny, &ci, &cj);
-    if (ci > 0.4999f) {
-        ci = 0.4999f;
-    } else if (ci < -0.5f) {
-        ci = -0.5f;
-    }
-    if (cj > 0.4999f) {
-        cj = 0.4999f;
-    } else if (cj < -0.5f) {
-        cj = -0.5f;
-    }
-    rt_fm_pixels(ci, cj, &nx, &ny);
+    float nx;
+    float ny;
+    int spatialTile = rt_fm_cross(&mx, &my, &nx, &ny, angle, &dirty, &haveDirty);
 
     // ⚠️ BOXED IN, HE STANDS (2026-10-30, his pick „Stát a AP nebrat“). Four radscorpions closed every side
     // around him; with the stick held the body ran on the spot, and since the run AP drain and the paused
@@ -10458,7 +10776,7 @@ static void rt_fm_drive(float angle, bool run, float dt)
         }
     }
 
-    int facing = rt_fm_facing_for(angle);
+    int facing = backing ? backRot : rt_fm_facing_for(angle);
     if (facing != obj_dude->rotation) {
         obj_set_rotation(obj_dude, facing, &r);
         if (haveDirty) {
@@ -10492,7 +10810,11 @@ static void rt_fm_drive(float angle, bool run, float dt)
     }
     while (rt_fm_frame >= 1.0f) {
         rt_fm_frame -= 1.0f;
-        obj_inc_frame(obj_dude, &r);
+        if (backing) {
+            obj_dec_frame(obj_dude, &r); // the walk backwards: his feet go behind him
+        } else {
+            obj_inc_frame(obj_dude, &r);
+        }
         if (haveDirty) {
             rect_min_bound(&dirty, &r, &dirty);
         } else {
@@ -10915,6 +11237,819 @@ static bool rt_in_registry(Object* obj)
     return false;
 }
 
+// --- THE CRITTERS THE LOCK PICKS AMONG (MODS "Combat") ------------------------------------------------------
+//
+// Realtime: the registry, exactly as before (rt_actors -- every loop below reads it unchanged there). Turn-based:
+// the registry never runs (combat_rt_update's realtime half), so the pad's lock, its right-stick step and RT
+// without a lock pick among the critters on the dude's elevation, gathered here. The list lives only until the
+// next refresh, and a freed critter is taken out of it at once (combat_rt_notify_critter_removed, _objects_freed).
+static Object* rt_tb_cands[RT_MAX_ACTORS];
+static int rt_tb_cand_count = 0;
+// Tracks whether WE forced the crosshair cursor for a lock, so we only revert it on unlock (and don't clobber a
+// crosshair the player set themselves). One flag for both modes' aims: the combat mode's switch drops the lock, and with
+// one each the old mode's crosshair stayed where the last enemy fell, the attack cursor with it.
+static bool rt_lock_set_crosshair = false;
+// This hold of LT has aimed already, so it re-aims at enemies only (see the LT code). One for both modes as well: LT held
+// through the switch is still the same hold.
+static bool rt_lt_hold_aimed = false;
+static unsigned int rt_tb_cands_at = 0;
+#define RT_TB_CANDS_REFRESH_MS 200
+
+static int rt_lock_cand_count()
+{
+    return rt_realtime ? rt_actor_count : rt_tb_cand_count;
+}
+
+static Object* rt_lock_cand(int i)
+{
+    return rt_realtime ? rt_actors[i].obj : rt_tb_cands[i];
+}
+
+// rt_in_registry's twin for the lock: by pointer, never dereferenced.
+static bool rt_lock_cand_has(Object* obj)
+{
+    if (rt_realtime) {
+        return rt_in_registry(obj);
+    }
+    if (obj == NULL) {
+        return false;
+    }
+    for (int i = 0; i < rt_tb_cand_count; i++) {
+        if (rt_tb_cands[i] == obj) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// `force`: now, for a pick that is about to be made; otherwise at most every RT_TB_CANDS_REFRESH_MS (the right
+// stick steps every frame it is out).
+static void rt_tb_cands_refresh(bool force)
+{
+    if (rt_realtime || obj_dude == NULL) {
+        return;
+    }
+    if (!force && rt_tb_cands_at != 0 && elapsed_time(rt_tb_cands_at) < RT_TB_CANDS_REFRESH_MS) {
+        return;
+    }
+    rt_tb_cands_at = get_time();
+    if (rt_tb_cands_at == 0) {
+        rt_tb_cands_at = 1;
+    }
+
+    rt_tb_cand_count = 0;
+    Object** list = NULL;
+    int count = obj_create_list(-1, obj_dude->elevation, OBJ_TYPE_CRITTER, &list);
+    for (int i = 0; i < count && rt_tb_cand_count < RT_MAX_ACTORS; i++) {
+        Object* critter = list[i];
+        if (critter == NULL || critter == obj_dude || (critter->data.critter.combat.results & DAM_DEAD) != 0) {
+            continue;
+        }
+        rt_tb_cands[rt_tb_cand_count++] = critter;
+    }
+    if (list != NULL) {
+        obj_delete_list(list);
+    }
+}
+
+static void rt_tb_cands_forget(Object* obj)
+{
+    for (int i = 0; i < rt_tb_cand_count; i++) {
+        if (rt_tb_cands[i] == obj) {
+            rt_tb_cands[i] = rt_tb_cands[rt_tb_cand_count - 1];
+            rt_tb_cand_count--;
+            return;
+        }
+    }
+}
+
+// WHO IS AN ENEMY IN TURN-BASED: the original's own answer, never realtime's (whose registry does not run
+// there). In a fight, one of its combatants (combat_list) on another team -- the very critters vanilla's
+// END COMBAT asks about. Out of one, a critter coming for him (a script's attack() set ENGAGING) or one
+// that hit him. Party members and his own team never.
+static bool rt_tb_hostile(Object* critter)
+{
+    if (critter == NULL || critter == obj_dude || obj_dude == NULL || !rt_is_critter(critter)
+        || (critter->data.critter.combat.results & DAM_DEAD) != 0) {
+        return false;
+    }
+    if (critter->data.critter.combat.team == obj_dude->data.critter.combat.team || isPartyMember(critter)) {
+        return false;
+    }
+    if (isInCombat()) {
+        return combat_tb_in_fight(critter);
+    }
+    return (critter->data.critter.combat.maneuver & CRITTER_MANEUVER_ENGAGING) != 0
+        || critter->data.critter.combat.whoHitMe == obj_dude;
+}
+
+// Is candidate i (rt_lock_cand) an enemy: the registry's flag in realtime, the original's answer in Turn-based.
+static bool rt_lock_cand_hostile(int i)
+{
+    return rt_realtime ? rt_actors[i].hostile : rt_tb_hostile(rt_tb_cands[i]);
+}
+
+// ===================== THE DODGE: asked, started, slid, ended =====================
+//
+// The design is in the state block under rt_clock. Asked from the pad's hook (B + left stick,
+// gamepad_ui) or the keyboard's D, acted on here on the frame's tick (rt_dodge_tick, ahead of the
+// stick poll) -- registering an animation is never done from the input hook.
+
+static bool rt_keyboard_walk(float* outX, float* outY);
+static void rt_tracers_fly_on(int serial);
+
+// His own attack as the dodge reads it: before the action frame the swing commits him; after it only
+// the follow-through is left, which a dodge cuts as a move does (shoot and move).
+enum {
+    RT_DUDE_ATTACK_NONE,
+    RT_DUDE_ATTACK_WINDUP,
+    RT_DUDE_ATTACK_FOLLOW,
+};
+
+static int rt_dude_attack_phase()
+{
+    for (int i = 0; i < rt_inflight_count; i++) {
+        RtInFlight* f = &rt_inflight[i];
+        if (f->attacker != obj_dude) {
+            continue;
+        }
+        // A shot or a throw is out at its release (a burst only once its pose ends: its rounds leave all
+        // through it); a blow at the swing's action frame. The raise before a shot (ANIM_POINT) is wind-up.
+        int type = rt_attack_type(&f->ctd);
+        bool shot = type == ATTACK_TYPE_RANGED || type == ATTACK_TYPE_THROW;
+        bool past = shot ? f->released : f->actionSeen;
+        return past ? RT_DUDE_ATTACK_FOLLOW : RT_DUDE_ATTACK_WINDUP;
+    }
+
+    // Committed already: what still plays on the body is the end of his swing or his shot.
+    int anim = FID_ANIM_TYPE(obj_dude->fid);
+    if (anim_busy_blocking(obj_dude) != 0
+        && (rt_is_attack_anim(anim) || anim == ANIM_UNPOINT || rt_in_shot_tail(obj_dude))) {
+        return RT_DUDE_ATTACK_FOLLOW;
+    }
+    return RT_DUDE_ATTACK_NONE;
+}
+
+// What holds his body, and whether the dodge may take it: NULL when it may (*cut names what it will cut,
+// "-" for nothing), otherwise why not.
+static const char* rt_dodge_body_refusal(const char** cut)
+{
+    *cut = "-";
+    if (critter_is_dead(obj_dude) || critter_is_prone(obj_dude) || rt_dude_incapacitated()
+        || (obj_dude->data.critter.combat.results & (DAM_KNOCKED_OUT | DAM_KNOCKED_DOWN)) != 0) {
+        return "down";
+    }
+    int kind = rt_reaction_kind(obj_dude);
+    if (kind == RT_REACT_FLINCH) {
+        return "stagger"; // a hit's stagger is a stop by design (MODS "Hits stagger")
+    }
+    if (kind != RT_REACT_NONE) {
+        return "down";
+    }
+    int phase = rt_dude_attack_phase();
+    if (phase == RT_DUDE_ATTACK_WINDUP) {
+        return "windup";
+    }
+    if (anim_busy_blocking(obj_dude) == 0) {
+        return NULL;
+    }
+
+    int anim = FID_ANIM_TYPE(obj_dude->fid);
+    if (phase == RT_DUDE_ATTACK_FOLLOW) {
+        *cut = "follow";
+    } else if (combat_rt_is_reloading(obj_dude)) {
+        *cut = "reload"; // it loads at its END: a cut reload loads nothing, and gives its AP back
+    } else if (combat_rt_is_injecting(obj_dude)) {
+        *cut = "jab"; // the same: the drug works at the jab's frame, the AP come back
+    } else if (anim == ANIM_WALK || anim == ANIM_RUNNING) {
+        *cut = "walk"; // the step mover's walk, or the walk-then-act of an A press
+    } else if (anim == ANIM_DODGE_ANIM) {
+        *cut = "dodge"; // a miss's dodge, or the last frames of his own
+    } else if (anim == ANIM_STAND) {
+        *cut = "idle"; // a fidget, the out-of-breath wipe, a script's lone stand
+    } else if (anim == ANIM_HIT_FROM_FRONT || anim == ANIM_HIT_FROM_BACK) {
+        return "stagger";
+    } else {
+        return "busy"; // a weapon swap, a pickup, a use: work a dodge does not throw away
+    }
+    return NULL;
+}
+
+// Lets go of what moves him and cuts what holds him (rt_dodge_body_refusal said it may), keeping the spot
+// he stands on: every cut sequence ends in dude_stand, which puts a body off free movement's rest back on
+// its tile centre.
+static void rt_dodge_take_body(const char* cut)
+{
+    rt_fm_release();
+    rt_stick_stop();
+    // An offset held for the end of his last swing (rt_swing_keep_tick) is the dodge's to move now: put back
+    // under the slide it would read as a jump.
+    rt_swing_keep_drop(obj_dude);
+
+    if (strcmp(cut, "follow") == 0 && rt_shot_tail_cut(obj_dude, "dodge")) {
+        return;
+    }
+
+    int keepX = obj_dude->x;
+    int keepY = obj_dude->y;
+    // anim_cut_pending: a miss's dodge and every attack are PRIORITIZED sequences; it still never ends an
+    // older one that is only dropping somebody's corpse.
+    for (int guard = 0; guard < 4 && anim_busy_blocking(obj_dude) != 0 && anim_cut_pending(obj_dude) == 0; guard++) {
+    }
+    anim_end_lone_stand(obj_dude);
+    if ((keepX != 0 || keepY != 0) && obj_dude->x == 0 && obj_dude->y == 0) {
+        Rect r;
+        obj_offset(obj_dude, keepX, keepY, &r);
+        tile_refresh_rect(&r, obj_dude->elevation);
+    }
+}
+
+// The pose, as a sequence of his own: the engine sees him busy exactly as during a miss's dodge, so his
+// attack, the reload, the prompt's actions and the movers all wait for it. PRIORITIZED, so a plain
+// reg_anim_clear from some vanilla path cannot end it halfway (a knockdown and a stagger still can:
+// anim_force_clear). Its frames are the slide's to step (rt_dodge_step_pose) -- its own pace is one frame
+// per two slide lengths (anim_set_dodge_timing), a bound -- and the slide ends it (rt_dodge_end_pose).
+static bool rt_dodge_register()
+{
+    bool ok = false;
+    anim_set_dodge_timing(obj_dude, RT_DODGE_SECONDS);
+    if (rt_register_begin(ANIMATION_REQUEST_RESERVED, "dodge")) {
+        register_priority(1);
+        const char* sfx = gsnd_build_character_sfx_name(obj_dude, ANIM_DODGE_ANIM, CHARACTER_SOUND_EFFECT_UNUSED);
+        register_object_play_sfx(obj_dude, sfx, 0);
+        register_object_animate(obj_dude, ANIM_DODGE_ANIM, 0);
+        ok = register_end() == 0;
+    }
+    anim_set_dodge_timing(NULL, 0.0f);
+    return ok;
+}
+
+// What his own attacks in the air still owe the pool. The dude's attack AP is charged at its COMMIT (playerApCost),
+// and he is free again before that: a shot at its release, a blow at its action frame -- and a throw or a rocket is
+// committed only where it lands, a second or two later. A dodge in that gap that counted the pool alone was bought
+// on credit: the landing then charged on top and drove it below zero (review 2026-11-30: a grenade 12 hexes out, two
+// dodges with 1 AP really free, the pool at -2 behind a bar that showed 0).
+static int rt_dude_ap_owed()
+{
+    int owed = 0;
+    for (int i = 0; i < rt_inflight_count; i++) {
+        if (rt_inflight[i].attacker == obj_dude && rt_inflight[i].playerApCost > 0) {
+            owed += rt_inflight[i].playerApCost;
+        }
+    }
+    return owed;
+}
+
+static void rt_dodge_refuse(const char* why, bool buzz, bool fromKey)
+{
+    if (buzz) {
+        gsound_play_sfx_file("iisxxxx1");
+    }
+    trace_event(TRACE_ACTION, "dodge-refused", "why=%s ap=%d owed=%d anim=%d moveBlk=%d tile=%d src=%s t=%.2f", why,
+        combat_rt_player_ap(), rt_dude_ap_owed(), obj_dude != NULL ? FID_ANIM_TYPE(obj_dude->fid) : -1,
+        rt_move_blocked ? 1 : 0, obj_dude != NULL ? obj_dude->tile : -1, fromKey ? "key" : "pad", rt_clock);
+    // The pad's B was claimed for this dodge on its press: no dodge, so its hold is the drug wheel's again -- not for a
+    // press inside a running slide, which is still the dodge's (one chained too early).
+    if (!fromKey && strcmp(why, "dodging") != 0) {
+        gamepad_ui_dodge_refused();
+    }
+}
+
+// The slide's own position (pixels from the tile it is on) is rt_fm_x/y, the free mover's master; the
+// art's per-frame offsets (a lean, a duck) are kept apart in rt_dodge_art_x/y so they show without ever
+// steering the slide, and are dropped when the pose ends (dude_stand stands him on rt_fm_x/y).
+static int rt_dodge_wrote_x = 0;
+static int rt_dodge_wrote_y = 0;
+static int rt_dodge_art_x = 0;
+static int rt_dodge_art_y = 0;
+
+static void rt_dodge_start(float sx, float sy, bool fromKey)
+{
+    if (obj_dude == NULL) {
+        return;
+    }
+
+    // The original's fight has no dodge (see the state block): whoever asked is let down without a sound, before
+    // anything else is looked at, and the pad's B is its own again.
+    if (combat_rt_tb_fight()) {
+        rt_dodge_refuse("tb", false, fromKey);
+        return;
+    }
+
+    // The keyboard's D dodges along the arrows held with it (they are the keyboard's stick).
+    if (fromKey && !rt_keyboard_walk(&sx, &sy)) {
+        rt_dodge_refuse("no-direction", true, fromKey);
+        return;
+    }
+
+    const char* cut = "-";
+    const char* why = NULL;
+    if (!rt_dodge_enabled) {
+        why = "off";
+    } else if (!rt_enabled) {
+        why = "no-rt";
+    } else if (rt_dodge_active) {
+        why = "dodging"; // one at a time: the next only once the slide is over
+    } else if (combat_rt_script_ui_locked()) {
+        why = "scene";
+    } else {
+        why = rt_dodge_body_refusal(&cut);
+    }
+    // Out of a fight it is free, as every step there is: the pool is not asked (it may still be filling up after a
+    // fight, and combat_rt_spend_ap would not take the points anyway).
+    if (why == NULL && rt_engaged && combat_rt_player_ap() - rt_dude_ap_owed() < RT_DODGE_AP) {
+        why = "ap"; // never on credit -- nor with the AP his own attack in the air still owes (rt_dude_ap_owed)
+    }
+    if (why == NULL && rt_move_blocked) {
+        why = "winded"; // walked the pool dry: 0 AP stops him, a dodge included, until it is back to resume_ap
+    }
+    if (why == NULL) {
+        int fid = art_id(OBJ_TYPE_CRITTER, obj_dude->fid & 0xFFF, ANIM_DODGE_ANIM, (obj_dude->fid & 0xF000) >> 12,
+            obj_dude->rotation + 1);
+        if (!art_exists(fid)) {
+            why = "art";
+        }
+    }
+
+    // The direction: the stick's screen angle, measured into the hex lattice exactly as free movement
+    // measures it (rt_fm_drive), so a dodge covers the same RT_DODGE_HEXES whichever way it goes.
+    float angle = atan2f(-sy, sx) * 57.2957795f + RT_GAMEPAD_ANGLE_OFFSET;
+    angle = fmodf(angle, 360.0f);
+    if (angle < 0.0f) {
+        angle += 360.0f;
+    }
+    float rad = angle * 0.0174532925f;
+    float dx = cosf(rad);
+    float dy = -sinf(rad); // screen y grows downward
+    float ci;
+    float cj;
+    rt_fm_cell(dx, dy, &ci, &cj);
+    float worldLen = sqrtf(ci * ci + cj * cj + ci * cj);
+    if (why == NULL && worldLen < 0.00001f) {
+        why = "no-direction";
+    }
+
+    if (why != NULL) {
+        // Switched off (or no realtime build in charge) the press was never a dodge: no buzz for that.
+        rt_dodge_refuse(why, strcmp(why, "off") != 0 && strcmp(why, "no-rt") != 0, fromKey);
+        return;
+    }
+
+    int fromAnim = FID_ANIM_TYPE(obj_dude->fid);
+    int apBefore = combat_rt_player_ap();
+    rt_dodge_take_body(cut);
+    if (anim_busy_blocking(obj_dude) != 0) {
+        rt_dodge_refuse("held", true, fromKey); // something the cut could not end (traced with what it was)
+        return;
+    }
+
+    // Facing: the LT lock while one is held -- he steps aside from what he is aiming at, still aiming at
+    // it -- otherwise unchanged: a sidestep, not a run (the facing from before the stick's push, see
+    // RT_DODGE_FACE_GRACE). (The lock's own list, not the registry: Turn-based has no registry.)
+    const char* face = "kept";
+    int faceRot = -1;
+    Object* lock = rt_lock_target;
+    if (lock != NULL && rt_lock_cand_has(lock) && !critter_is_dead(lock) && lock->elevation == obj_dude->elevation
+        && lock->tile != obj_dude->tile) {
+        faceRot = tile_dir(obj_dude->tile, lock->tile);
+        face = "lock";
+    } else if (rt_stick_moved_since >= 0.0f && rt_stick_moved_since <= rt_clock
+        && rt_clock - rt_stick_moved_since <= RT_DODGE_FACE_GRACE && rt_stick_rest_rot >= 0 && rt_stick_rest_rot < 6) {
+        faceRot = rt_stick_rest_rot;
+        face = faceRot != obj_dude->rotation ? "rest" : "kept";
+    }
+    if (faceRot >= 0 && faceRot != obj_dude->rotation) {
+        Rect r;
+        obj_set_rotation(obj_dude, faceRot, &r);
+        tile_refresh_rect(&r, obj_dude->elevation);
+    }
+
+    if (!rt_dodge_register()) {
+        rt_dodge_refuse("register", true, fromKey);
+        return;
+    }
+
+    combat_rt_spend_ap(RT_DODGE_AP);
+    rt_dodge_paid = apBefore - combat_rt_player_ap();
+
+    rt_dodge_active = true;
+    rt_dodge_t0 = rt_clock;
+    rt_dodge_broken = false;
+    rt_dodge_dx = dx;
+    rt_dodge_dy = dy;
+    rt_dodge_hex_px = 1.0f / worldLen;
+    rt_dodge_done = 0.0f;
+    rt_dodge_stopped = false;
+    rt_dodge_overrun = 0;
+    rt_dodge_from_tile = obj_dude->tile;
+    rt_dodge_serial++;
+
+    // The slide starts from where the body stands, and free movement's state is the slide's from here on.
+    rt_fm_x = (float)obj_dude->x;
+    rt_fm_y = (float)obj_dude->y;
+    rt_fm_rest_tile = obj_dude->tile;
+    rt_dodge_wrote_x = obj_dude->x;
+    rt_dodge_wrote_y = obj_dude->y;
+    rt_dodge_art_x = 0;
+    rt_dodge_art_y = 0;
+    rt_stick_active = false;
+    rt_move_input_age = 0.0f; // movement input, as far as the rest of the model asks
+    rt_move_stuck_since = -1.0f;
+
+    trace_event(TRACE_ACTION, "dodge", "n=%d ang=%.0f tile=%d rot=%d face=%s cut=%s from=%d ap=%d->%d cost=%d free=%d src=%s t=%.2f",
+        rt_dodge_serial, angle, obj_dude->tile, obj_dude->rotation, face, cut, fromAnim, apBefore,
+        combat_rt_player_ap(), apBefore - combat_rt_player_ap(), rt_free_move ? 1 : 0, fromKey ? "key" : "pad", rt_clock);
+}
+
+// The pose's frames, evenly over the slide (u = 0..1 of it). ⚠️ NOT the sad's job: _object_animate steps a
+// sad at most one frame per game frame and restarts its wait from that frame, so even a fitted pace came
+// out half again too slow at 60 fps -- frame 4 of 7 when the slide was over. Stepped the way the sad steps
+// a frame (the next frame, then its offset), so the art's own lean shows; those offsets are the art's
+// (rt_dodge_art_x/y), never the slide's.
+static void rt_dodge_step_pose(float u)
+{
+    if (FID_ANIM_TYPE(obj_dude->fid) != ANIM_DODGE_ANIM) {
+        return; // not on yet: its first frame shows on the sad's first tick
+    }
+
+    CacheEntry* handle;
+    Art* art = art_ptr_lock(obj_dude->fid, &handle);
+    if (art == NULL) {
+        return;
+    }
+    int frames = art_frame_max_frame(art);
+    int want = (int)(u * frames);
+    if (want > frames - 1) {
+        want = frames - 1;
+    }
+
+    Rect dirty;
+    bool haveDirty = false;
+    for (int guard = 0; guard < frames && obj_dude->frame < want; guard++) {
+        Rect r;
+        obj_inc_frame(obj_dude, &r);
+        if (haveDirty) {
+            rect_min_bound(&dirty, &r, &dirty);
+        } else {
+            dirty = r;
+            haveDirty = true;
+        }
+        int fx = 0;
+        int fy = 0;
+        art_frame_hot(art, obj_dude->frame, obj_dude->rotation, &fx, &fy);
+        obj_offset(obj_dude, fx, fy, &r);
+        rect_min_bound(&dirty, &r, &dirty);
+    }
+    art_ptr_unlock(handle);
+
+    if (haveDirty) {
+        tile_refresh_rect(&dirty, obj_dude->elevation);
+    }
+}
+
+// The slide is over: so is the pose, at once (dude_stand). Not when something else took the body.
+//   - Free movement: he stands exactly where the slide left him -- dude_stand stands a free-moving body on
+//     rt_fm_x/y (combat_rt_dude_rest_offset), and the pose's own lean glides out under Smooth movement.
+//   - The step mover: dude_stand puts him back on his tile's centre, where its next walk starts from,
+//     gliding there under Smooth movement. ⚠️ Not put back off-centre afterwards (as rt_cut_walk_in_place
+//     does for a cut walk): dude_stand has already started a glide from the drawn spot to the centre, and
+//     moving the body under it would draw him a whole offset away for a frame.
+static void rt_dodge_end_pose()
+{
+    for (int guard = 0; guard < 4 && FID_ANIM_TYPE(obj_dude->fid) == ANIM_DODGE_ANIM && anim_busy_blocking(obj_dude) != 0
+         && anim_cut_pending(obj_dude) == 0;
+         guard++) {
+    }
+    if (rt_free_move) {
+        int keepX = (int)lroundf(rt_fm_x);
+        int keepY = (int)lroundf(rt_fm_y);
+        if (obj_dude->x != keepX || obj_dude->y != keepY) {
+            Rect r;
+            obj_offset(obj_dude, keepX - obj_dude->x, keepY - obj_dude->y, &r);
+            tile_refresh_rect(&r, obj_dude->elevation);
+        }
+    } else {
+        rt_fm_x = (float)obj_dude->x;
+        rt_fm_y = (float)obj_dude->y;
+    }
+    rt_dodge_art_x = 0;
+    rt_dodge_art_y = 0;
+}
+
+static void rt_dodge_finish(const char* why)
+{
+    int poseAnim = FID_ANIM_TYPE(obj_dude->fid);
+    int poseFrame = obj_dude->frame;
+    rt_dodge_active = false;
+    if (strcmp(why, "taken") == 0) {
+        rt_dodge_broken = true; // whatever took him -- a blast's knockdown, its stagger -- ends the i-frames too
+    } else {
+        rt_dodge_end_pose();
+    }
+    // Where he stands now is where the next walk starts.
+    rt_fm_rest_tile = obj_dude->tile;
+    // pose= the art and frame he was in as the slide ended (the dodge's is 13, on its last frame); x,y where he stands.
+    trace_event(TRACE_ACTION, "dodge-end", "n=%d why=%s moved=%.2f dist=%d tile=%d->%d x=%d y=%d pose=%d/%d now=%d busy=%d t=%.2f",
+        rt_dodge_serial, why, rt_dodge_done, tile_dist(rt_dodge_from_tile, obj_dude->tile), rt_dodge_from_tile,
+        obj_dude->tile, obj_dude->x, obj_dude->y, poseAnim, poseFrame, FID_ANIM_TYPE(obj_dude->fid),
+        anim_busy_blocking(obj_dude), rt_clock);
+}
+
+// Every frame, ahead of the stick: acts on a request, then moves the slide on.
+static void rt_dodge_tick()
+{
+    if (obj_dude == NULL) {
+        rt_dodge_req = false;
+        rt_dodge_active = false;
+        return;
+    }
+
+    if (rt_dodge_req) {
+        rt_dodge_req = false;
+        if (elapsed_time(rt_dodge_req_at) > RT_DODGE_REQUEST_STALE_MS) {
+            rt_dodge_refuse("stale", false, rt_dodge_req_key);
+        } else {
+            rt_dodge_start(rt_dodge_req_x, rt_dodge_req_y, rt_dodge_req_key);
+        }
+    }
+
+    if (!rt_dodge_active) {
+        return;
+    }
+
+    float elapsed = rt_clock - rt_dodge_t0;
+    int anim = FID_ANIM_TYPE(obj_dude->fid);
+
+    // Something took the body from the dodge: a blast's knockdown or stagger (blasts are not dodged by
+    // i-frames), death, a script. Until the pose's first frame shows, the old one is still on him.
+    if (critter_is_dead(obj_dude) || critter_is_prone(obj_dude) || rt_reaction_kind(obj_dude) != RT_REACT_NONE
+        || (anim != ANIM_DODGE_ANIM && (elapsed >= RT_DODGE_START_GRACE || anim_busy_blocking(obj_dude) == 0))) {
+        rt_dodge_finish("taken");
+        return;
+    }
+
+    // Eased out: the step bursts off and settles, which reads as a dodge and not as a short run.
+    float u = elapsed / RT_DODGE_SECONDS;
+    if (u > 1.0f) {
+        u = 1.0f;
+    } else if (u < 0.0f) {
+        u = 0.0f;
+    }
+    float want = RT_DODGE_HEXES * (1.0f - (1.0f - u) * (1.0f - u));
+    float hexes = want - rt_dodge_done;
+    int spatialTile = -1;
+    const char* end = NULL;
+
+    // The pose's frames for this moment of the slide; then what the pose did to the body since the last slide
+    // step -- its first frame's placement, each frame's lean -- is counted as the art's own, never the slide's.
+    rt_dodge_step_pose(u);
+    rt_dodge_art_x += obj_dude->x - rt_dodge_wrote_x;
+    rt_dodge_art_y += obj_dude->y - rt_dodge_wrote_y;
+    rt_dodge_wrote_x = obj_dude->x;
+    rt_dodge_wrote_y = obj_dude->y;
+
+    if (hexes > 0.0001f && !rt_dodge_stopped) {
+        float mx = rt_dodge_dx * hexes * rt_dodge_hex_px;
+        float my = rt_dodge_dy * hexes * rt_dodge_hex_px;
+        float fromX = rt_fm_x;
+        float fromY = rt_fm_y;
+        float nx;
+        float ny;
+        Rect dirty;
+        bool haveDirty = false;
+        float angle = atan2f(-rt_dodge_dy, rt_dodge_dx) * 57.2957795f;
+
+        // The free mover's own core: one cell a frame at most, the wall slide, blockers stop it. (It flags
+        // itself as the mover, so nothing reads this as somebody else touching a driven body.)
+        rt_fm_in_drive = true;
+        spatialTile = rt_fm_cross(&mx, &my, &nx, &ny, angle, &dirty, &haveDirty);
+        rt_fm_in_drive = false;
+
+        // The push the core took (capped at a cell a frame); what it could not take is asked again next frame.
+        float pushLen = sqrtf(mx * mx + my * my);
+        float movedLen = sqrtf((nx - fromX) * (nx - fromX) + (ny - fromY) * (ny - fromY));
+        rt_dodge_done += pushLen / rt_dodge_hex_px;
+        if (spatialTile < 0 && movedLen < 0.05f * pushLen) {
+            rt_dodge_stopped = true; // pressed against something: the slide stops there, at the cell's edge
+            trace_event(TRACE_ACTION, "dodge-stopped", "n=%d moved=%.2f tile=%d x=%d y=%d t=%.2f", rt_dodge_serial,
+                rt_dodge_done, obj_dude->tile, (int)lroundf(nx), (int)lroundf(ny), rt_clock);
+        }
+
+        rt_fm_x = nx;
+        rt_fm_y = ny;
+        rt_fm_rest_tile = obj_dude->tile;
+
+        int px = (int)lroundf(nx) + rt_dodge_art_x;
+        int py = (int)lroundf(ny) + rt_dodge_art_y;
+        if (px != obj_dude->x || py != obj_dude->y) {
+            Rect r;
+            obj_offset(obj_dude, px - obj_dude->x, py - obj_dude->y, &r);
+            if (haveDirty) {
+                rect_min_bound(&dirty, &r, &dirty);
+            } else {
+                dirty = r;
+                haveDirty = true;
+            }
+        }
+        rt_dodge_wrote_x = obj_dude->x;
+        rt_dodge_wrote_y = obj_dude->y;
+
+        if (haveDirty) {
+            tile_refresh_rect(&dirty, obj_dude->elevation);
+        }
+    }
+
+    // ⚠️ THE SLIDE ENDS ON ITS DISTANCE, NOT ON ITS CLOCK ALONE (review 2026-11-30). It is timed on rt_clock but moved
+    // at most a cell a frame (rt_fm_cross), and the first frame after a long one -- the pause menu, the inventory, a
+    // hitch -- gets the whole quarter second at once (main.cc caps the frame there): u leapt to 1, one capped push,
+    // and the dodge was over short of its hexes (moved=1.29 after a pause; low frame rates lose the tail the same
+    // way). So past its time it slides on at that cap until the distance is covered -- unless it ran into something.
+    if (end == NULL && elapsed >= RT_DODGE_SECONDS) {
+        if (rt_dodge_stopped) {
+            end = "blocked";
+        } else if (rt_dodge_done >= RT_DODGE_HEXES - 0.01f || ++rt_dodge_overrun > RT_DODGE_OVERRUN_FRAMES) {
+            end = "done";
+        }
+    }
+    if (end != NULL) {
+        rt_dodge_finish(end);
+    }
+
+    // LAST, as in rt_fm_drive: a spatial script can do anything (a fight, a map change) and runs to its end
+    // inside this call.
+    if (spatialTile >= 0) {
+        trace_event(TRACE_FLOW, "fm-spatial", "tile=%d dodge=1 t=%.2f", spatialTile, rt_clock);
+        scr_chk_spatials_in(obj_dude, spatialTile, map_elevation);
+    }
+}
+
+// The pad's B + left stick (gamepad_ui) or the keyboard's D. x/y: the stick, screen space; ignored from
+// the keyboard, whose arrows are read when the request is acted on.
+void combat_rt_request_dodge(float x, float y, bool fromKeyboard)
+{
+    rt_dodge_req = true;
+    rt_dodge_req_x = x;
+    rt_dodge_req_y = y;
+    rt_dodge_req_key = fromKeyboard;
+    rt_dodge_req_at = get_time();
+    trace_event(TRACE_INPUT, "dodge-press", "x=%.2f y=%.2f src=%s t=%.2f", x, y, fromKeyboard ? "key" : "pad", rt_clock);
+}
+
+bool combat_rt_dude_dodging(Object* critter)
+{
+    return critter != NULL && critter == obj_dude && rt_dodge_owns_body();
+}
+
+void combat_rt_set_dodge(bool enabled)
+{
+    rt_dodge_enabled = enabled;
+}
+
+bool combat_rt_get_dodge()
+{
+    return rt_dodge_enabled;
+}
+
+// A hit on him that a dodge has just taken away: was it the perfect one?
+static void rt_perfect_dodge(Object* attacker)
+{
+    if (!rt_realtime || !rt_engaged || attacker == NULL || attacker == obj_dude || rt_perfect_serial == rt_dodge_serial
+        || rt_clock - rt_dodge_t0 > RT_PERFECT_DODGE_SECONDS || perk_level(PERK_PERFECT_DODGE) < 1) {
+        return;
+    }
+    rt_perfect_serial = rt_dodge_serial;
+    rt_perfect_slow = true;
+    rt_perfect_slow_at = get_time();
+    int apBefore = combat_rt_player_ap();
+    combat_rt_refund_ap(rt_dodge_paid);
+    trace_event(TRACE_COMBAT, "perfect-dodge", "n=%d att=%d since=%.2f ap=%d->%d t=%.2f", rt_dodge_serial, attacker->id,
+        rt_clock - rt_dodge_t0, apBefore, combat_rt_player_ap(), rt_clock);
+}
+
+// THE DODGE AT THE COMMIT (D3): an attack that lands on him as a HIT inside the dodge's i-frames is a miss
+// -- the bullet at its arrival, the blow at its action frame, a thrown weapon or a bolt at its landing, and
+// since 2026-12-02 A BLAST at its going off (after rt_blast_filter, which already let off whoever got out
+// of its radius) -- the treatment rt_projectile_dodge gives a sidestep (the bullets fly on past). The blast
+// still goes off for everyone else in it: only his share is gone. And a blow that was already on its way
+// when he dodged, landing after the i-frames with him out of its reach, misses too: stepping out of a
+// melee reach is the point. True when it turned the hit on him into a miss: the commit then plays no
+// reaction on him -- the dodge already was one.
+static bool rt_dodge_filter(RtInFlight* f, int attackType, bool thrown, bool explosive)
+{
+    Attack* at = &f->ctd;
+    if (obj_dude == NULL || rt_dodge_t0 < -999.0f || rt_clock < rt_dodge_t0) {
+        return false;
+    }
+
+    bool blast = f->blastRadius > 0;
+    bool melee = attackType == ATTACK_TYPE_MELEE || attackType == ATTACK_TYPE_UNARMED;
+    const char* kind = blast ? "blast"
+        : f->bullet          ? "bullet"
+        : thrown             ? "thrown"
+        : explosive          ? "proj"
+        : f->flame           ? "flame"
+        : melee              ? "melee"
+                             : "ranged";
+    bool iframes = rt_dodge_iframes_on();
+    Object* attacker = at->attacker;
+    bool dodged = false;
+
+    // His own grenade's backwash, thrown too close, inside his i-frames: the same.
+    if (blast && iframes && attacker == obj_dude && (at->attackerFlags & DAM_BACKWASH) != 0) {
+        trace_event(TRACE_COMBAT, "dodge-iframe", "att=%d pid=%d kind=blast who=thrower dmg=%d since=%.2f t=%.2f",
+            obj_dude->id, obj_dude->pid, at->attackerDamage, rt_clock - rt_dodge_t0, rt_clock);
+        at->attackerFlags &= ~(DAM_BACKWASH | DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT | DAM_DEAD | DAM_ON_FIRE);
+        at->attackerDamage = 0;
+    }
+
+    if (at->defender == obj_dude && (at->attackerFlags & DAM_HIT) != 0) {
+        const char* how = iframes ? "dodge-iframe" : NULL;
+        int dist = attacker != NULL ? obj_dist(attacker, obj_dude) : -1;
+        int reach = attacker != NULL ? item_w_range(attacker, at->hitMode) : -1;
+        if (how == NULL && melee && !blast && !rt_dodge_broken && attacker != NULL
+            && rt_dodge_t0 + RT_DODGE_SECONDS >= f->started && dist > reach) {
+            how = "dodge-reach";
+        }
+        if (how != NULL) {
+            trace_event(TRACE_COMBAT, how, "att=%d pid=%d kind=%s dmg=%d crit=%d dist=%d reach=%d since=%.2f t=%.2f",
+                attacker != NULL ? attacker->id : -1, attacker != NULL ? attacker->pid : -1, kind, at->defenderDamage,
+                (at->attackerFlags & DAM_CRITICAL) != 0 ? 1 : 0, dist, reach, rt_clock - rt_dodge_t0, rt_clock);
+            at->attackerFlags &= ~(DAM_HIT | DAM_CRITICAL);
+            at->defenderDamage = 0;
+            at->defenderFlags = 0;
+            at->defenderKnockback = 0;
+            rt_tracers_fly_on(f->serial); // the bullets it dodged fly on past where he stood
+            dodged = true;
+            if (iframes) {
+                rt_perfect_dodge(attacker);
+            }
+        }
+    }
+
+    // ...and caught beside another target (a burst's cone): off the list, like the flamer's jet does it.
+    if (iframes) {
+        int kept = 0;
+        for (int i = 0; i < at->extrasLength; i++) {
+            if (at->extras[i] == obj_dude) {
+                trace_event(TRACE_COMBAT, "dodge-iframe", "att=%d pid=%d kind=%s who=extra dmg=%d since=%.2f t=%.2f",
+                    attacker != NULL ? attacker->id : -1, attacker != NULL ? attacker->pid : -1, kind,
+                    at->extrasDamage[i], rt_clock - rt_dodge_t0, rt_clock);
+                rt_perfect_dodge(attacker);
+                continue;
+            }
+            if (kept != i) {
+                at->extras[kept] = at->extras[i];
+                at->extrasHitLocation[kept] = at->extrasHitLocation[i];
+                at->extrasDamage[kept] = at->extrasDamage[i];
+                at->extrasFlags[kept] = at->extrasFlags[i];
+                at->extrasKnockback[kept] = at->extrasKnockback[i];
+            }
+            kept++;
+        }
+        at->extrasLength = kept;
+    }
+
+    return dodged;
+}
+
+// THE DODGE AGAINST A BLAST THAT IS NO ATTACK IN FLIGHT (actionExplode: a charge going off, a trap, a script's
+// explosion) -- the commit's rt_dodge_filter never sees those. True when `critter` is the dude inside his
+// i-frames: actionExplode then does not make him the blast's target.
+bool combat_rt_dodge_spares(Object* critter)
+{
+    if (!rt_enabled || critter == NULL || critter != obj_dude || !rt_dodge_iframes_on()) {
+        return false;
+    }
+    trace_event(TRACE_COMBAT, "dodge-iframe", "att=-1 pid=-1 kind=explosion who=target tile=%d since=%.2f t=%.2f",
+        obj_dude->tile, rt_clock - rt_dodge_t0, rt_clock);
+    return true;
+}
+
+// ...and off its list of extras, before anything clears their animations (his slide's pose among them).
+void combat_rt_dodge_spare_extras(Attack* attack)
+{
+    if (!rt_enabled || attack == NULL || obj_dude == NULL || !rt_dodge_iframes_on()) {
+        return;
+    }
+    int kept = 0;
+    for (int i = 0; i < attack->extrasLength; i++) {
+        if (attack->extras[i] == obj_dude) {
+            trace_event(TRACE_COMBAT, "dodge-iframe", "att=-1 pid=-1 kind=explosion who=extra tile=%d since=%.2f t=%.2f",
+                obj_dude->tile, rt_clock - rt_dodge_t0, rt_clock);
+            continue;
+        }
+        if (kept != i) {
+            attack->extras[kept] = attack->extras[i];
+            attack->extrasHitLocation[kept] = attack->extrasHitLocation[i];
+            attack->extrasDamage[kept] = attack->extrasDamage[i];
+            attack->extrasFlags[kept] = attack->extrasFlags[i];
+            attack->extrasKnockback[kept] = attack->extrasKnockback[i];
+        }
+        kept++;
+    }
+    attack->extrasLength = kept;
+}
+
 // Nearest hostile combatant within the dude's weapon range, or NULL. Used by the
 // gamepad attack (which has no mouse cursor to pick a target).
 static Object* rt_nearest_hostile_in_range(int hitMode)
@@ -10923,8 +12058,8 @@ static Object* rt_nearest_hostile_in_range(int hitMode)
     Object* best = NULL;
     int bestDist = range + 1;
 
-    for (int i = 0; i < rt_actor_count; i++) {
-        Object* critter = rt_actors[i].obj;
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* critter = rt_lock_cand(i);
         // Only ACTIVE hostiles here -- rt_is_combatant, NOT rt_is_targetable. Note precisely what
         // that excludes: DEAD and KNOCKED-OUT (unconscious). A merely KNOCKED-DOWN critter still
         // counts as active, which is right -- it stands back up in a beat and keeps fighting.
@@ -10936,7 +12071,7 @@ static Object* rt_nearest_hostile_in_range(int hitMode)
         // interacts and the prompt returns. You can still FINISH a knocked-out enemy by locking it
         // (R3) -- rt_is_lockable + the lock/aim/fire paths use rt_is_targetable, so a held lock
         // still fires.
-        if (!rt_is_combatant(critter) || !rt_actors[i].hostile) {
+        if (!rt_is_combatant(critter) || !rt_lock_cand_hostile(i)) {
             continue;
         }
 
@@ -11121,8 +12256,8 @@ static Object* rt_lock_pick_facing(int minClass)
     int bestClass = 0;
     float bestScore = 0.0f;
 
-    for (int i = 0; i < rt_actor_count; i++) {
-        Object* critter = rt_actors[i].obj;
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* critter = rt_lock_cand(i);
         if (!rt_is_lockable(critter)) {
             continue;
         }
@@ -11188,7 +12323,7 @@ static Object* rt_lock_pick_initial(int minClass)
     float rememberedOff = -1.0f;
 
     if (remembered != NULL
-        && rt_in_registry(remembered)
+        && rt_lock_cand_has(remembered)
         && rt_is_lockable(remembered)
         && rt_lock_class(remembered) >= minClass
         && obj_dist(obj_dude, remembered) <= rt_lock_reach(remembered)
@@ -11311,9 +12446,9 @@ static Object* rt_nearest_hostile_in_sight(int hitMode)
     int range = item_w_range(obj_dude, hitMode);
     Object* best = NULL;
     int bestDist = range + 1;
-    for (int i = 0; i < rt_actor_count; i++) {
-        Object* critter = rt_actors[i].obj;
-        if (!rt_is_combatant(critter) || !rt_actors[i].hostile) {
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* critter = rt_lock_cand(i);
+        if (!rt_is_combatant(critter) || !rt_lock_cand_hostile(i)) {
             continue;
         }
         int dist = obj_dist(obj_dude, critter);
@@ -11355,9 +12490,9 @@ static Object* rt_unlocked_attack_target(int hitMode, bool takeKnockedOut)
     // when nobody ACTIVE is in reach, RT takes the nearest knocked-out enemy in weapon range and in sight: after the
     // active ones, so it never turns from one still fighting you; before an idle animal, which never fought you.
     if (takeKnockedOut) {
-        for (int i = 0; i < rt_actor_count; i++) {
-            Object* critter = rt_actors[i].obj;
-            if (critter == obj_dude || !rt_actors[i].hostile || !rt_is_targetable(critter)
+        for (int i = 0; i < rt_lock_cand_count(); i++) {
+            Object* critter = rt_lock_cand(i);
+            if (critter == obj_dude || !rt_lock_cand_hostile(i) || !rt_is_targetable(critter)
                 || (critter->data.critter.combat.results & DAM_KNOCKED_OUT) == 0) {
                 continue;
             }
@@ -11373,8 +12508,8 @@ static Object* rt_unlocked_attack_target(int hitMode, bool takeKnockedOut)
         }
     }
 
-    for (int i = 0; i < rt_actor_count; i++) {
-        Object* critter = rt_actors[i].obj;
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* critter = rt_lock_cand(i);
         if (critter == obj_dude || !rt_is_combatant(critter) || !rt_hostile_by_nature(critter)) {
             continue;
         }
@@ -11530,9 +12665,9 @@ static Object* rt_nearest_hostile_lockable()
     Object* best = NULL;
     int bestDist = INT_MAX;
 
-    for (int i = 0; i < rt_actor_count; i++) {
-        Object* critter = rt_actors[i].obj;
-        if (critter == obj_dude || !rt_actors[i].hostile || !rt_is_combatant(critter)) {
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* critter = rt_lock_cand(i);
+        if (critter == obj_dude || !rt_lock_cand_hostile(i) || !rt_is_combatant(critter)) {
             continue;
         }
 
@@ -11680,8 +12815,8 @@ static bool rt_directional_lock(float sx, float sy)
     // can pick out, not about the step. Without it the stick could flick the lock onto someone LT
     // would refuse to lock in the first place. Perception, or the weapon's reach for a shooter
     // (rt_lock_reach).
-    for (int i = 0; i < rt_actor_count; i++) {
-        Object* c = rt_actors[i].obj;
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* c = rt_lock_cand(i);
         if (c == anchor || !rt_is_lockable(c) || (!rt_lock_in_sight(c) && !rt_lock_peeking(c))) {
             continue;
         }
@@ -11757,8 +12892,8 @@ static void rt_lock_diag(float sx, float sy)
     float ax = (ab.ulx + ab.lrx) * 0.5f;
     float ay = (ab.uly + ab.lry) * 0.5f;
 
-    for (int i = 0; i < rt_actor_count; i++) {
-        Object* c = rt_actors[i].obj;
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* c = rt_lock_cand(i);
         if (c == NULL || c == obj_dude || c == rt_lock_target || c == anchor) {
             continue;
         }
@@ -12811,7 +13946,9 @@ static void rt_fled_reaggro_tick()
 static int rt_lock_reach(Object* critter)
 {
     int reach = rt_lock_range();
-    if (rt_shooting_at_dude(critter)) {
+    // Turn-based (MODS "Combat"): nobody is "shooting" in the registry's sense, but an enemy in the original's fight
+    // is one you may answer as far as the gun in your hand reaches.
+    if (rt_shooting_at_dude(critter) || (!rt_realtime && isInCombat() && rt_tb_hostile(critter))) {
         int weapon = item_w_range(obj_dude, rt_player_hit_mode());
         if (weapon > reach) {
             reach = weapon;
@@ -19035,6 +20172,7 @@ static void rt_abandon_encounter()
     rt_shooter_count = 0; // who shot at him on the map being left (rt_note_shot_at_dude)
     rt_offscreen_shooters_reset();
     rt_blast_rings_reset(); // tiles of the map being left; its view is redrawn whole anyway
+    fight_hud_reset();
     // SQUAD ORDERS: the focus belongs to this map (a map change or a load ends it), the chevrons to its view.
     // SQUAD COMMAND: and so do the posts, every companion's own focus and a HEAL ME on its way (the orders table); hold
     // fire and the weapon picks are the session's (rt_reset_session_state), NO HEALING the dialogue's opt-out (kept
@@ -19086,6 +20224,16 @@ static void rt_abandon_encounter()
     rt_fm_facing = -1;
     rt_stick_dest = -1;
     rt_stick_last_sector = -1;
+    // The dodge belongs to the map being left (its tiles, its rt_clock): neither a slide nor a request
+    // nor its i-frames carry over.
+    rt_dodge_req = false;
+    rt_dodge_active = false;
+    rt_dodge_stopped = false;
+    rt_dodge_t0 = -1000.0f;
+    rt_dodge_broken = false;
+    rt_perfect_slow = false;
+    rt_stick_moved_since = -1.0f;
+    rt_stick_rest_rot = -1;
 
     // The held attacker offsets point at objects the caller is about to free.
     rt_swing_keep_clear_all();
@@ -19231,6 +20379,7 @@ void combat_rt_init()
     config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_PROJECTILES_KEY, &projectiles);
     rt_projectiles = projectiles != 0;
     tile_set_overlay(rt_world_overlay);
+    fight_hud_init();
     rt_tracers_reset();
 
     // The ring where a blast will go off (MODS "Blast ring"). Default "Awareness": his call, 2026-11-08.
@@ -19268,6 +20417,19 @@ void combat_rt_init()
     int freeMove = 1;
     config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_FREE_MOVE_KEY, &freeMove);
     rt_free_move = freeMove != 0;
+
+    // The dodge, B + left stick in a fight (MODS "Dodge"). Default ON: his pick „postav úskok“, 2026-11-30.
+    int dodge = 1;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_DODGE_KEY, &dodge);
+    rt_dodge_enabled = dodge != 0;
+
+    // MODS "Wild Wasteland" (death_rewind.cc). ON, his „zapni v obou falloutech“ (2026-12-15).
+    int wildWasteland = 1;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_WILD_WASTELAND_KEY, &wildWasteland);
+    death_rewind_set_enabled(wildWasteland != 0);
+    int wildWastelandDeaths = 0;
+    config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_WILD_WASTELAND_DEATHS_KEY, &wildWastelandDeaths);
+    death_rewind_set_deaths(wildWastelandDeaths);
 
 
     // How hard AGILITY bends that cadence per critter (0 = the old flat rate for everyone).
@@ -19652,11 +20814,129 @@ void combat_rt_set_realtime_pending(int realtime)
     rt_realtime_pending = realtime != 0 ? 1 : 0;
 }
 
+// WHAT ONLY THE REALTIME HALF FINISHES (from the Fallout 1 fork): an attack in the air (the commit pass lands its
+// blow) and a living body a hit still holds -- a stagger, a fall, the lying, the getting up (rt_reaction_tick). A
+// switch to Turn-based waits for them: taken in that moment the blow never landed until Realtime was chosen again, the
+// body lay there for good, and his dodge stayed refused (windup / stagger / down) for as long as the mode stood. Each
+// ends by itself within seconds; an entry past RT_REACT_STUCK_SECONDS holds nothing up, and a critter knocked OUT is
+// woken by its own queued event in either mode.
+// ...and the map scripts' look at a fight just over, which is the next frame's (rt_map_update_on_exit): skipped, a door
+// that opens on the fight's end stayed shut.
+static bool rt_realtime_unfinished()
+{
+    if (rt_inflight_count > 0 || rt_map_update_on_exit) {
+        return true;
+    }
+    for (int i = 0; i < rt_reaction_count; i++) {
+        const RtReaction* r = &rt_reactions[i];
+        if (r->kind != RT_REACT_FLINCH && r->kind != RT_REACT_FALLING && r->kind != RT_REACT_PRONE
+            && r->kind != RT_REACT_STANDING) {
+            continue;
+        }
+        if (r->obj == NULL || critter_is_dead(r->obj) || rt_clock - r->tEnter >= RT_REACT_STUCK_SECONDS
+            || (r->obj != obj_dude && (r->obj->data.critter.combat.results & DAM_KNOCKED_OUT) != 0)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+// THE MODE SWITCHES AS SOON AS NO FIGHT IS ON (his "Ano, přidej" 2026-12-02, after "turn based se dá přepínat
+// tlačítkem na gamepadu?"). The pause menu's X and MODS "Combat" set the pending value and the cfg; the first world
+// frame without a fight hands the game to it -- at once out of a fight, the moment one ends otherwise (until then
+// only a load or a new game did, from combat_rt_reset, which still applies it too). Never in the middle of a fight:
+// neither scheduler can take over the other's fight half-way, so a press in one waits for its end.
+// Leaving Realtime, realtime's leftovers on the critters go, as a Turn-based load clears them (combatLoad): a
+// whoHitMe, an ENGAGING or a damageLastTurn makes _combatai_want_to_join say yes, and that critter would join the
+// first original fight on its floor and refuse every END COMBAT. Leaving Turn-based there is nothing to clear
+// (_combat_over did). Either way the lock and the Turn-based lock list go (each mode picks its own), and the AP
+// strip is repainted by the mode now running.
+// ⚠️ AND HIS BREATH COMES BACK (2026-12-14): out of AP he stops until they refill (rt_move_blocked), and only realtime's
+// half ever lets that go -- on the frame after his fight at the latest. But this switch runs ahead of it, so a fight
+// ended from outside (END COMBAT, a map left) handed the stop to Turn-based, where nothing refills or clears it: he
+// stood rooted until the next load, the stick and the dodge both refused.
+static void rt_tb_presses_rearm();
+
+static void rt_combat_mode_switch_tick()
+{
+    bool want = rt_realtime_pending != 0;
+    if (want == rt_realtime || obj_dude == NULL) {
+        return;
+    }
+    if (isInCombat() || rt_engaged || dialog_active()) {
+        return;
+    }
+    if (!want && rt_realtime_unfinished()) {
+        return;
+    }
+
+    int cleared = 0;
+    if (!want) {
+        for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+            for (Object* obj = obj_find_first_at(elevation); obj != NULL; obj = obj_find_next_at()) {
+                if (PID_TYPE(obj->pid) != OBJ_TYPE_CRITTER) {
+                    continue;
+                }
+                if (obj->data.critter.combat.whoHitMe != NULL
+                    || (obj->data.critter.combat.maneuver & CRITTER_MANEUVER_ENGAGING) != 0
+                    || obj->data.critter.combat.damageLastTurn != 0) {
+                    cleared++;
+                }
+                obj->data.critter.combat.whoHitMe = NULL;
+                obj->data.critter.combat.maneuver &= ~CRITTER_MANEUVER_ENGAGING;
+                obj->data.critter.combat.damageLastTurn = 0;
+            }
+        }
+    }
+    rt_lock_target = NULL;
+    rt_lock_push_anchor = NULL;
+    rt_lock_preaim_target = NULL;
+    rt_player_intent_target = NULL;
+    rt_player_intent_ttl = 0.0f;
+    rt_tb_cand_count = 0;
+    rt_last_hud_ap = -1;
+    if (rt_move_blocked || rt_run_blocked) {
+        rt_move_blocked = false;
+        rt_run_blocked = false;
+        trace_event(TRACE_ACTION, "move-unblocked", "ap=%d why=mode-switch t=%.2f", rt_player_ap, rt_clock);
+    }
+    // The reaction table holds settled entries at most now, and nothing would retire them in Turn-based. Nor would
+    // anything shut realtime's combat box, still open for a moment after its fight: END TURN stayed lit out of a fight.
+    rt_reaction_clear_all();
+    intface_rt_combat_box_reset();
+
+    // WHAT THE OLD MODE LEFT ON SCREEN AND IN HIS HANDS (from Fallout 1, 2026-12-14): the usual press of X is in a fight,
+    // so the switch comes the moment the last enemy falls, LT and RT still held. The crosshair and the outlines go before
+    // the mode flips: each mode takes down only its own. And an RT held since the last shot is not a press in Turn-based --
+    // with LT's lock on the nearest man left, it shot at him.
+    bool hadCrosshair = rt_lock_set_crosshair;
+    if (gmouse_3d_get_mode() == GAME_MOUSE_MODE_CROSSHAIR) {
+        gmouse_3d_set_mode(GAME_MOUSE_MODE_MOVE);
+    }
+    rt_lock_set_crosshair = false;
+    rt_aim_outlines_clear();
+    if (!want) {
+        rt_tb_presses_rearm();
+    }
+
+    trace_event(TRACE_FLOW, "combat-switch", "to=%s cleared=%d crosshair=%d", want ? "realtime" : "turn-based", cleared,
+        hadCrosshair ? 1 : 0);
+    combat_rt_apply_combat_mode("switch");
+    display_print(want ? "Realtime combat." : "Turn-based combat.");
+}
+
 void combat_rt_tb_fight_begin()
 {
     if (!combat_rt_turn_based() || obj_dude == NULL) {
         return;
     }
+
+    // ⚠️ A FIGHT CAN START IN THE MIDDLE OF A DODGE, and there is none in the original's: the one under way ends here, a
+    // press still waiting for its frame is dropped, and no i-frame outlives the slide (rt_clock stands still until the
+    // fight is over: an explosion many turns later would still have spared him). The re-centre below then stands him on
+    // his hex.
+    rt_dodge_drop("tb");
 
     // ⚠️ A FIGHT CAN START IN THE MIDDLE OF A FREE WALK (a spatial script, a hostile's attack() on its
     // heartbeat): the free mover drives the body without a sequence, so _combat_begin's animationStop never
@@ -19705,9 +20985,9 @@ void combat_rt_tb_fight_begin()
         obj_dude->tile, fromX, fromY, obj_dude->x, obj_dude->y, stood ? 1 : 0, wasFree ? 1 : 0, anim,
         wheelWasUp ? 1 : 0);
 
-    // ⚠️ THE PAD'S HOOK (its step, D6): what the pad had asked of the world -- a queued heal, slot use, reload,
-    // exit run, deferred A -- is dropped HERE (Fallout 1's gamepad_ui_tb_fight_begin), so none of it is carried
-    // into the fight or out after it.
+    // ...and what the pad had asked of the world (a queued heal, slot use, reload, exit run, deferred A): none of it
+    // is carried into the fight or out after it.
+    gamepad_ui_tb_fight_begin();
 }
 
 // Refresh rt_door_tiles for the dude's current tile. Usable, UNLOCKED doors only: pulling the
@@ -20161,12 +21441,18 @@ bool combat_rt_request_throw(Object* target)
 // what a player sees coming. The self-played dodger reacts to it (autotest.cc).
 bool combat_rt_dude_targeted()
 {
+    return combat_rt_dude_attacker() != NULL;
+}
+
+// ...and who: the first such attacker (the self-played dodger waits out its raise -- autotest "quickstep").
+Object* combat_rt_dude_attacker()
+{
     for (int i = 0; i < rt_inflight_count; i++) {
         if (rt_inflight[i].defender == obj_dude && rt_inflight[i].attacker != obj_dude) {
-            return true;
+            return rt_inflight[i].attacker;
         }
     }
-    return false;
+    return NULL;
 }
 
 // One of the dude's own attacks is under way (registered, not yet committed) -- the self-played runs
@@ -20459,6 +21745,13 @@ void combat_rt_poll_gamepad()
     static bool rt_traced_stick_on = false;
 
     if (x * x + y * y > RT_GAMEPAD_DEADZONE * RT_GAMEPAD_DEADZONE) {
+        // The facing he had while the stick rested, taken the frame it leaves the rest -- before the walk
+        // below turns him -- for a dodge pressed a moment later (rt_dodge_start: a sidestep keeps it).
+        if (rt_stick_moved_since < 0.0f || rt_stick_moved_since > rt_clock) {
+            rt_stick_moved_since = rt_clock;
+            rt_stick_rest_rot = obj_dude->rotation;
+        }
+
         // Map the analog angle to the hex rotation whose on-screen walk
         // direction is nearest. Per off_tile (tile.cc), the actual screen walk
         // angles are E 0, NE 36.9, NW 143.1, W 180, SW 216.9, SE 323.1 deg --
@@ -20583,13 +21876,17 @@ void combat_rt_poll_gamepad()
 
         // SHOOT AND MOVE: a shot that has left the gun gives the body back to the stick at once
         // (rt_shot_tail_cut) -- only when the stick may actually move him, so 0 AP still stops him.
-        if (!rt_move_blocked || rt_ap_empty_walks) {
+        bool dodging = rt_dodge_owns_body();
+        if (!dodging && (!rt_move_blocked || rt_ap_empty_walks)) {
             rt_shot_tail_cut(obj_dude, "stick");
         }
 
         // Out of AP (walked/ran the pool dry): stop until it regenerates to the resume
         // threshold. Standing lets the pool climb back (see rt_move_blocked).
-        if (rt_free_move) {
+        if (dodging) {
+            // THE DODGE'S SLIDE OWNS THE BODY (rt_dodge_tick moves it): the stick that aimed it waits
+            // for it to end, then walks on from wherever it left him.
+        } else if (rt_free_move) {
             // The body leaves the grid. Out of AP it stops (or walks, under ap_empty_walks) for
             // exactly the same reasons the step mover does -- the AP model is not what changed.
             if (rt_move_blocked && !rt_ap_empty_walks) {
@@ -20611,6 +21908,7 @@ void combat_rt_poll_gamepad()
         }
     } else {
         rt_stick_last_sector = -1;
+        rt_stick_moved_since = -1.0f; // at rest: the next push takes his facing afresh
         rt_fm_release();
         rt_stick_stop();
         if (rt_traced_stick_on) {
@@ -20726,7 +22024,6 @@ void combat_rt_poll_gamepad()
     // mě jen Killian"* -- the man he had just saved, one held trigger away from being shot. So within
     // one hold that has already aimed at something, the next pick must be someone fighting you; a
     // neutral takes a fresh LT press (or the right stick), i.e. a decision, never a leftover finger.
-    static bool rt_lt_hold_aimed = false;
     if (!ltAim) {
         rt_lt_hold_aimed = false;
     }
@@ -20764,9 +22061,7 @@ void combat_rt_poll_gamepad()
     // want. The cursor is glued to the locked critter's on-screen center every frame so the aim
     // point tracks it (the stick no longer free-aims while locked). Edge-triggered with a
     // re-center arm: one push steps exactly one target and a held stick doesn't spin.
-    // Tracks whether WE forced the crosshair cursor for a lock, so we only revert
-    // it on unlock (and don't clobber a crosshair the player set themselves).
-    static bool rt_lock_set_crosshair = false;
+    // (rt_lock_set_crosshair: the crosshair cursor is the lock's, put back on unlock.)
 
     // The keyboard's Q / E: one step left / right of the current target, anchored on it exactly the
     // way a fresh right-stick push is. Nothing to step from without a lock -- hold Shift first.
@@ -21292,7 +22587,9 @@ bool combat_rt_try_world_loot()
 {
     // Not under a script's scene: the tap reached past the lock (Miria's scene drops your gear at your
     // feet, and picking the bag back up in the dark sent Grisham to his shotgun).
-    if (obj_dude == NULL || combat_rt_script_ui_locked()) {
+    // Nor in a Turn-based fight (MODS "Combat"): only combat_rt_update opens it, and that runs again only after
+    // the fight -- the body would open by itself then. A lit-up corpse is the use prompt's, at the original's price.
+    if (obj_dude == NULL || combat_rt_script_ui_locked() || combat_rt_tb_fight()) {
         return false;
     }
 
@@ -21995,6 +23292,22 @@ static bool rt_tracer_segment(RtTracer* tr, int* x0, int* y0, int* x1, int* y1, 
     return true;
 }
 
+// THE LOOK: A BLUR (2026-12-16, his pick „3 Smouha“ of four mock-ups -- glass, blur, faint; before it a solid 7 px
+// streak, his look A of 2026-10-18): the streak's colour laid over the ground, twice as long, its tail fading out, with
+// soft see-through edges above and below. A pellet (length 0) stays a dot, see-through as well.
+static void rt_tracer_blend_line(Rect* rect, int x0, int y0, int x1, int y1, int rgb, int a0, int a1)
+{
+    int dx = abs(x1 - x0);
+    int dy = abs(y1 - y0);
+    int n = dx > dy ? dx : dy;
+    for (int i = 0; i <= n; i++) {
+        int x = n > 0 ? x0 + (x1 - x0) * i / n : x0;
+        int y = n > 0 ? y0 + (y1 - y0) * i / n : y0;
+        int a = n > 0 ? a0 + (a1 - a0) * i / n : a1;
+        tile_overlay_blend(rect, x, y, rgb, a);
+    }
+}
+
 // The overlay (tile.cc refresh_game): every tracer in the air, clipped to what is being repainted.
 static void rt_tracers_render(Rect* rect, int elevation)
 {
@@ -22008,21 +23321,19 @@ static void rt_tracers_render(Rect* rect, int elevation)
         if (!rt_tracer_segment(tr, &x0, &y0, &x1, &y1, &gone)) {
             continue;
         }
-        int core = colorTable[tr->rgb];
         if (rt_tracer_underline) {
             int edge = colorTable[(((tr->rgb >> 10) & 31) * 2 / 3 << 10) | (((tr->rgb >> 5) & 31) * 2 / 3 << 5) | ((tr->rgb & 31) * 2 / 3)];
             tile_overlay_line(rect, x0, y0 + tr->thick, x1, y1 + tr->thick, edge);
         }
-        // A one-pixel pellet (buckshot) gets a dark pixel under it, so it reads on light ground
-        // without being drawn any bigger.
-        if (tr->length <= 0.0f && tr->thick == 1) {
-            tile_overlay_line(rect, x1, y1 + 1, x1, y1 + 1, colorTable[RT_RGB(4, 3, 2)]);
-        }
+        // A round pellet of thickness n is an n x n dot; a streak is n lines one under the other.
+        int dx = tr->length <= 0.0f ? tr->thick - 1 : 0;
+        int tx = x0 - (x1 - x0); // the tail: as long again behind the streak (nothing for a pellet)
+        int ty = y0 - (y1 - y0);
         for (int t = 0; t < tr->thick; t++) {
-            // A round pellet of thickness n is an n x n dot; a streak is n lines one under the other.
-            int dx = tr->length <= 0.0f ? tr->thick - 1 : 0;
-            tile_overlay_line(rect, x0, y0 + t, x1 + dx, y1 + t, core);
+            rt_tracer_blend_line(rect, tx, ty + t, x1 + dx, y1 + t, tr->rgb, 0, 200);
         }
+        rt_tracer_blend_line(rect, tx, ty - 1, x1 + dx, y1 - 1, tr->rgb, 0, 70);
+        rt_tracer_blend_line(rect, tx, ty + tr->thick, x1 + dx, y1 + tr->thick, tr->rgb, 0, 70);
     }
 }
 
@@ -22039,10 +23350,17 @@ static void rt_tracers_tick()
         bool live = rt_tracer_segment(tr, &x0, &y0, &x1, &y1, &gone);
         Rect now;
         if (live) {
-            now.ulx = (x0 < x1 ? x0 : x1) - 2;
-            now.uly = (y0 < y1 ? y0 : y1) - 2;
-            now.lrx = (x0 > x1 ? x0 : x1) + 2;
-            now.lry = (y0 > y1 ? y0 : y1) + 3;
+            // The tail drawn as long again behind the streak (rt_tracers_render).
+            int tx = x0 - (x1 - x0);
+            int ty = y0 - (y1 - y0);
+            int lox = tx < x0 ? tx : x0;
+            int hix = tx > x0 ? tx : x0;
+            int loy = ty < y0 ? ty : y0;
+            int hiy = ty > y0 ? ty : y0;
+            now.ulx = (lox < x1 ? lox : x1) - 2;
+            now.uly = (loy < y1 ? loy : y1) - 2;
+            now.lrx = (hix > x1 ? hix : x1) + 2;
+            now.lry = (hiy > y1 ? hiy : y1) + 3;
         }
         if (tr->elevation == map_elevation) {
             if (tr->painted) {
@@ -22245,6 +23563,214 @@ static void rt_squad_mark_render(Rect* rect, int elevation)
     }
 }
 
+// --- THE SHOT TRAIL (2026-12-16) ---------------------------------------------------------------------
+//
+// His „laser, plasma, rakety ... aby byly taky tak rozmazane“, after he picked the blur for the bullet tracers: a
+// rocket, a plasma ball, a laser bolt or a thrown item drags fading copies of its own sprite behind it, along its
+// flight, the nearest the most there. The sprite itself stays sharp on top. cfg shot_trail, the MODS row "Shot trails":
+// default ON (his „Ano, zapni“), Off in the Vanilla preset.
+#define RT_TRAIL_MAX ACTION_RT_FLYING_SLOTS
+#define RT_TRAIL_GHOSTS 4
+#define RT_TRAIL_STEP 4 // pixels between two copies
+static const int rt_trail_alpha[RT_TRAIL_GHOSTS] = { 120, 80, 48, 22 }; // nearest first, of 256
+
+typedef struct RtTrail {
+    Object* obj; // matched against the launched projectiles every frame, never followed on its own
+    int launchTile; // where it was first seen: the flight's direction is from there
+    int launchX;
+    int launchY;
+    int elevation;
+    bool painted;
+    Rect last;
+} RtTrail;
+
+static RtTrail rt_trails[RT_TRAIL_MAX];
+static int rt_shot_trail_cfg = -1;
+
+static bool rt_shot_trail_on()
+{
+    if (rt_shot_trail_cfg < 0) {
+        int v = 1;
+        config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, "shot_trail", &v);
+        rt_shot_trail_cfg = v != 0 ? 1 : 0;
+    }
+    return rt_shot_trail_cfg != 0;
+}
+
+void combat_rt_set_shot_trail(bool on)
+{
+    rt_shot_trail_cfg = on ? 1 : 0;
+}
+
+bool combat_rt_get_shot_trail()
+{
+    return rt_shot_trail_on();
+}
+
+static RtTrail* rt_trail_of(Object* obj)
+{
+    for (int i = 0; i < RT_TRAIL_MAX; i++) {
+        if (rt_trails[i].obj == obj) {
+            return &rt_trails[i];
+        }
+    }
+    return NULL;
+}
+
+// The screen direction of the flight so far and how far it has come, in pixels; false before it has moved.
+static bool rt_trail_dir(RtTrail* t, Object* obj, float* ux, float* uy, float* len)
+{
+    int ax, ay, bx, by;
+    if (tile_coord(t->launchTile, &ax, &ay, obj->elevation) != 0 || tile_coord(obj->tile, &bx, &by, obj->elevation) != 0) {
+        return false;
+    }
+    float dx = (float)((bx + obj->x) - (ax + t->launchX));
+    float dy = (float)((by + obj->y) - (ay + t->launchY));
+    float l = sqrtf(dx * dx + dy * dy);
+    if (l < 2.0f) {
+        return false;
+    }
+    *ux = dx / l;
+    *uy = dy / l;
+    *len = l;
+    return true;
+}
+
+static int rt_trail_ghost_count(float len)
+{
+    int n = (int)(len / RT_TRAIL_STEP);
+    return n < RT_TRAIL_GHOSTS ? n : RT_TRAIL_GHOSTS;
+}
+
+static void rt_trails_render(Rect* rect, int elevation)
+{
+    if (!rt_shot_trail_on()) {
+        return;
+    }
+    for (int s = 0; s < ACTION_RT_FLYING_SLOTS; s++) {
+        Object* obj = action_rt_flying_at(s);
+        if (obj == NULL || obj->elevation != elevation) {
+            continue;
+        }
+        RtTrail* t = rt_trail_of(obj);
+        float ux, uy, len;
+        if (t == NULL || !rt_trail_dir(t, obj, &ux, &uy, &len)) {
+            continue;
+        }
+        int ghosts = rt_trail_ghost_count(len);
+        if (ghosts <= 0) {
+            continue;
+        }
+        CacheEntry* handle;
+        Art* art = art_ptr_lock(obj->fid, &handle);
+        if (art == NULL) {
+            continue;
+        }
+        int w = art_frame_width(art, obj->frame, obj->rotation);
+        int h = art_frame_length(art, obj->frame, obj->rotation);
+        unsigned char* data = art_frame_data(art, obj->frame, obj->rotation);
+        Rect cur;
+        obj_bound(obj, &cur);
+        if (data != NULL && w > 0 && h > 0) {
+            for (int k = ghosts; k >= 1; k--) {
+                int gx = (int)lroundf(-ux * RT_TRAIL_STEP * k);
+                int gy = (int)lroundf(-uy * RT_TRAIL_STEP * k);
+                for (int sy = 0; sy < h; sy++) {
+                    for (int sx = 0; sx < w; sx++) {
+                        unsigned char c = data[sy * w + sx];
+                        if (c == 0) {
+                            continue;
+                        }
+                        int lx = sx + gx;
+                        int ly = sy + gy;
+                        if (lx >= 0 && lx < w && ly >= 0 && ly < h && data[ly * w + lx] != 0) {
+                            continue; // under the sprite itself, which stays sharp
+                        }
+                        tile_overlay_blend(rect, cur.ulx + lx, cur.uly + ly, Color2RGB(c), rt_trail_alpha[k - 1]);
+                    }
+                }
+            }
+        }
+        art_ptr_unlock(handle);
+    }
+}
+
+// Once a frame: a trail for every new projectile, a repaint where each was and is, the gone ones let go.
+static void rt_trails_tick()
+{
+    bool on = rt_shot_trail_on();
+    for (int i = 0; i < RT_TRAIL_MAX; i++) {
+        RtTrail* t = &rt_trails[i];
+        if (t->obj == NULL) {
+            continue;
+        }
+        bool live = false;
+        for (int s = 0; s < ACTION_RT_FLYING_SLOTS; s++) {
+            if (action_rt_flying_at(s) == t->obj) {
+                live = true;
+                break;
+            }
+        }
+        if (!live) {
+            if (t->painted && t->elevation == map_elevation) {
+                tile_refresh_rect(&t->last, t->elevation);
+            }
+            t->obj = NULL;
+        }
+    }
+    if (!on) {
+        return;
+    }
+    for (int s = 0; s < ACTION_RT_FLYING_SLOTS; s++) {
+        Object* obj = action_rt_flying_at(s);
+        if (obj == NULL) {
+            continue;
+        }
+        RtTrail* t = rt_trail_of(obj);
+        if (t == NULL) {
+            t = rt_trail_of(NULL);
+            if (t == NULL) {
+                continue;
+            }
+            t->obj = obj;
+            t->launchTile = obj->tile;
+            t->launchX = obj->x;
+            t->launchY = obj->y;
+            t->elevation = obj->elevation;
+            t->painted = false;
+            continue;
+        }
+        float ux, uy, len;
+        Rect box;
+        obj_bound(obj, &box);
+        if (rt_trail_dir(t, obj, &ux, &uy, &len)) {
+            int reach = RT_TRAIL_STEP * rt_trail_ghost_count(len) + 1;
+            int gx = (int)lroundf(-ux * reach);
+            int gy = (int)lroundf(-uy * reach);
+            if (gx < 0) {
+                box.ulx += gx;
+            } else {
+                box.lrx += gx;
+            }
+            if (gy < 0) {
+                box.uly += gy;
+            } else {
+                box.lry += gy;
+            }
+        }
+        if (obj->elevation == map_elevation) {
+            Rect dirty = box;
+            if (t->painted) {
+                rect_min_bound(&dirty, &t->last, &dirty);
+            }
+            tile_refresh_rect(&dirty, obj->elevation);
+        }
+        t->elevation = obj->elevation;
+        t->last = box;
+        t->painted = true;
+    }
+}
+
 // The tile overlay (tile.cc refresh_game): the blast rings on the ground, then the tracers over them, then the
 // squad's chevrons over everything -- and over them the squad command mode's own marks (the outlines round who, the
 // dotted lines, the brackets round the cursor's target; gamepad_ui through combat_rt_set_squad_mode_hooks), the
@@ -22252,11 +23778,13 @@ static void rt_squad_mark_render(Rect* rect, int elevation)
 static void rt_world_overlay(Rect* rect, int elevation)
 {
     rt_blast_rings_render(rect, elevation);
+    rt_trails_render(rect, elevation);
     rt_tracers_render(rect, elevation);
     rt_squad_mark_render(rect, elevation);
     if (rt_squad_overlay_fn != NULL) {
         rt_squad_overlay_fn(rect, elevation);
     }
+    fight_hud_render(rect, elevation); // hit numbers, and how far his AP reach on his turn
 }
 
 // Where the held quick throw would go off, and how far: the target's tile while it is within the throw's
@@ -23764,7 +25292,7 @@ bool combat_rt_squad_mode_frozen()
 
 float combat_rt_world_rate()
 {
-    return rt_enabled ? rt_squad_slow_rate() : 1.0f;
+    return rt_enabled ? rt_squad_slow_rate() * rt_perfect_rate() : 1.0f;
 }
 
 void combat_rt_set_squad_mode_hooks(CombatRtSquadOverlayFn overlay, CombatRtSquadForgetFn forget)
@@ -25030,6 +26558,736 @@ static void rt_klamath_pasture_tick()
 }
 #endif // FALLOUT_RT_GAME == 2 (the Klamath pasture)
 
+// --- THE PAD IN A TURN-BASED FIGHT (MODS "Combat", decision D6) -------------------------------------------
+//
+// The original's fight blocks inside combat(): combat_rt_update and gamepad_ui_tick do not run until it is
+// over. gamepad_ui pumps these from inside it instead -- combat_rt_tb_turn_tick on the dude's turn
+// (combat_input), combat_rt_tb_cam_tick in its waits (combat_turn_run) -- and main.cc runs
+// combat_rt_tb_world_tick between fights, where an RT starts one the original way. Nothing here touches the
+// realtime pool, the warm bit or the pending attack: every price is the original's, paid by the original's
+// own code (object_move per hex, combat_attack_this, the called-shot window).
+//
+// The same layout as realtime, so nothing has to be relearned: the left stick walks (X held runs), LT locks
+// with the realtime picker (rt_lock_pick_initial, over rt_lock_cand), the right stick steps the lock, RT
+// attacks what is locked -- or what RT without a lock would take -- and R3 makes it a called shot. ONE PRESS
+// IS ONE ATTACK, as one click is in the original: a held RT does not repeat.
+
+// The pad drives the view in the original's fight only while the mouse is not in use: a mouse player there
+// scrolls by the screen's edge, as in the original, and the two would fight over the view.
+//
+// THE CURSOR ON HIS TURN (2026-12-14, his „chtěl bych right joystickem a u steam decku tím padem který je jako
+// myš ... ovládat skrze to“, and of the two offers „Jen v tahovém boji“). With no lock the right stick moves the
+// original's own pointer there, as a real mouse beside the pad does (the Deck's trackpad), and the pointer is what
+// it points at without a mode to switch: an enemy = the attack cursor with the chance over him, a thing to use =
+// the hand, the ground = the hex with its AP. A (or the mouse's button) clicks it, RT shoots the one under it. It
+// comes up on him (or on the enemy it last pointed at) and stays up while he thinks; LT's lock, a step, or the
+// end of his turn put it away. Pushed against the screen's edge it looks further (rt_tb_cursor_look: the camera
+// lets go of him until then). Out of a turn-based fight the right stick picks people and things as before.
+static bool rt_tb_cursor_up = false;
+static bool rt_tb_cursor_stick = false; // the stick moved it last, not the mouse
+static bool rt_tb_cursor_manual = false; // the mouse's right button chose a cursor by hand: left alone
+static bool rt_tb_cursor_look = false; // the view was scrolled with it
+static int rt_tb_cursor_tile = -1; // where he stood as it came up
+static int rt_tb_cursor_mode = -1; // the cursor we set last
+static unsigned int rt_tb_cursor_push_ms = 0;
+static Object* rt_tb_cursor_enemy = NULL; // the one it last pointed at (compared, never read: rt_lock_cand_has)
+
+static bool rt_tb_pad_drives()
+{
+    if (gamepad_ui_get_controller() == NULL) {
+        return false;
+    }
+    if (rt_tb_cursor_up) {
+        return !rt_tb_cursor_look;
+    }
+    return !gamepad_ui_mouse_in_use();
+}
+
+bool combat_rt_follow_cam_on()
+{
+    if (!rt_enabled) {
+        return false;
+    }
+    if (rt_realtime || !isInCombat()) {
+        return true;
+    }
+    return rt_tb_pad_drives();
+}
+
+// The walk the stick registered on the dude's turn: our sequence while it is in flight.
+static bool rt_tb_walk_on = false;
+static bool rt_tb_walk_stopping = false; // let go: the step in progress ends it (anim_move_truncate)
+static bool rt_tb_walk_run = false;
+static int rt_tb_walk_rot = -1; // the heading of the last step queued
+static int rt_tb_walk_dest = -1; // where the queued steps end
+static int rt_tb_walk_start = -1; // the hex it set out from (the walk's first frames read as no step yet)
+static int rt_tb_stick_sector = -1;
+// Each press and push must start inside the turn it acts in: one held from an enemy's turn -- or from before
+// the fight -- is let go first (the original's kb_clear at his turn start). LT is not on this list: aiming is
+// no action, and holding it through an enemy's turn is how you keep your eye on him.
+static bool rt_tb_stick_armed = false;
+static unsigned int rt_tb_stick_epoch = 0; // gamepad_ui_input_epoch as the stick's last tick saw it
+static bool rt_tb_rt_armed = false;
+static bool rt_tb_r3_armed = false;
+static bool rt_tb_prev_rt = false;
+static bool rt_tb_prev_r3 = false;
+static bool rt_tb_prev_lt = false;
+// The lock's own state, the realtime poll's twins (that poll never runs in Turn-based).
+static bool rt_tb_lt_owns_lock = false;
+static unsigned int rt_tb_cam_ms = 0;
+
+static void rt_tb_walk_forget()
+{
+    rt_tb_walk_on = false;
+    rt_tb_walk_stopping = false;
+    rt_tb_walk_rot = -1;
+    rt_tb_walk_dest = -1;
+    rt_tb_walk_start = -1;
+}
+
+// What RT takes without a lock: realtime's own pick (rt_unlocked_attack_target -- the nearest enemy in the
+// weapon's reach with a clean line, an unconscious one after the active, then an animal) over the original's
+// enemies (rt_tb_hostile). NULL: nobody, and the press buzzes.
+static Object* rt_tb_cursor_pick(int radius);
+
+static Object* rt_tb_attack_target(int hitMode)
+{
+    if (rt_lock_target != NULL && rt_is_targetable(rt_lock_target)) {
+        return rt_lock_target;
+    }
+    // The cursor says whom: the one under it, or so near that the trigger was plainly meant for him.
+    if (rt_tb_cursor_up) {
+        Object* pointed = rt_tb_cursor_pick(RT_MOUSE_AIM_RADIUS);
+        if (pointed != NULL) {
+            return pointed;
+        }
+    }
+    rt_tb_cands_refresh(true);
+    return rt_unlocked_attack_target(hitMode, true);
+}
+
+static void rt_tb_pad_trace(const char* button, const char* action, Object* target, bool ok, const char* why)
+{
+    trace_event(TRACE_INPUT, "tb-pad", "%s -> %s target=%d pid=%d ok=%d why=%s ap=%d free=%d fight=%d",
+        button, action, target != NULL ? target->id : -1, target != NULL ? target->pid : -1, ok ? 1 : 0,
+        why != NULL ? why : "-", obj_dude != NULL ? obj_dude->data.critter.combat.ap : -1, combat_free_move,
+        isInCombat() ? 1 : 0);
+}
+
+// THE LEFT STICK ON HIS TURN: hex by hex, every hex the original's price -- paid by object_move at the
+// crossing (1 AP, 4 / 8 with crippled legs, Bonus Move's free hexes first), and the walk ends where his AP
+// do, there and nowhere else. The step mover's shape (rt_stick_move): a short straight segment, one hex
+// appended while the stick still points on, the queued hex turned when it points elsewhere -- but none of
+// its realtime parts: no AP top-up, no cut of another animation (the original serialises: a new walk only
+// on a free body), no crowd assist and no doorway magnet (a step he did not point at costs AP too), and a
+// stick let go finishes the step under way instead of leaving him between two hexes.
+static void rt_tb_stick_tick(bool canStart)
+{
+    SDL_GameController* pad = gamepad_ui_get_controller();
+    float x = pad != NULL ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) / RT_GAMEPAD_AXIS_MAX : 0.0f;
+    float y = pad != NULL ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) / RT_GAMEPAD_AXIS_MAX : 0.0f;
+    bool pushed = x * x + y * y > RT_GAMEPAD_DEADZONE * RT_GAMEPAD_DEADZONE;
+
+    // A SCREEN WITH ITS OWN LOOP CLOSED SINCE THE LAST TICK (review 2026-11-30: the inventory on BACK, the pause
+    // menu on START, the loot window, the character sheet). Their highlight moves with this stick, and this pump
+    // does not run inside their loops, so the wheel and screen test below never saw them: a push still held as
+    // one closed walked him at once, every hex paid. Each of them bumps the input epoch on its way out -- the
+    // push has to come back to the middle first, as after a wheel.
+    unsigned int epoch = gamepad_ui_input_epoch();
+    if (epoch != rt_tb_stick_epoch) {
+        rt_tb_stick_epoch = epoch;
+        rt_tb_stick_armed = false;
+    }
+
+    // Over: at its end, at 0 AP, against something. (Not by the art: the walk's first frames still show the
+    // stand, until object_move's first step.)
+    if (rt_tb_walk_on && anim_busy(obj_dude) == 0) {
+        rt_tb_walk_forget();
+    }
+
+    if (!pushed) {
+        rt_tb_stick_armed = true;
+        rt_tb_stick_sector = -1;
+        if (rt_tb_walk_on && !rt_tb_walk_stopping) {
+            anim_move_truncate(obj_dude);
+            rt_tb_walk_stopping = true;
+            rt_tb_pad_trace("stick", "stop", NULL, true, "released");
+        }
+        return;
+    }
+    if (!rt_tb_stick_armed) {
+        return; // held since before his turn: back to the middle first
+    }
+    if (radial_wheel_is_open() || gamepad_ui_menu_active() || inven_any_open() || dialog_active()) {
+        if (rt_tb_walk_on && !rt_tb_walk_stopping) {
+            anim_move_truncate(obj_dude);
+            rt_tb_walk_stopping = true;
+        }
+        // A push that aims a wheel (the drug, weapon and ammo wheels aim with this stick) or moves about a screen
+        // is not a walk: held on as it closes, it must come back to the middle first -- every hex here costs AP.
+        rt_tb_stick_armed = false;
+        return;
+    }
+
+    // The heading, bucketed into the six hex directions with the realtime stick's hysteresis (see the
+    // sector table in combat_rt_poll_gamepad: equal 60-degree sectors, a 35-degree hold on the old one).
+    static const int sectorToRotation[6] = { ROTATION_E, ROTATION_NE, ROTATION_NW, ROTATION_W, ROTATION_SW, ROTATION_SE };
+    float angle = atan2f(-y, x) * 57.2957795f + RT_GAMEPAD_ANGLE_OFFSET;
+    angle = fmodf(angle, 360.0f);
+    if (angle < 0.0f) {
+        angle += 360.0f;
+    }
+    int sector = ((int)((angle + 30.0f) / 60.0f)) % 6;
+    if (rt_tb_stick_sector != -1 && sector != rt_tb_stick_sector) {
+        float dev = fmodf(angle - 60.0f * rt_tb_stick_sector + 540.0f, 360.0f) - 180.0f;
+        if (dev > -35.0f && dev < 35.0f) {
+            sector = rt_tb_stick_sector;
+        }
+    }
+    rt_tb_stick_sector = sector;
+    int rotation = sectorToRotation[sector];
+    bool run = gamepad_ui_run_on();
+
+    int perHex = critter_compute_ap_from_distance(obj_dude, 1);
+    if (perHex < 1) {
+        perHex = 1;
+    }
+    int budget = obj_dude->data.critter.combat.ap + combat_free_move;
+
+    if (rt_tb_walk_on) {
+        if (rt_tb_walk_stopping) {
+            return; // let go and pushed again inside one step: that step ends it, the next push starts anew
+        }
+        if (run != rt_tb_walk_run) {
+            // A gait is the art itself: the step under way ends the walk, the new gait starts from the hex.
+            anim_move_truncate(obj_dude);
+            rt_tb_walk_stopping = true;
+            return;
+        }
+        int pending = anim_move_pending_steps(obj_dude);
+        // obj->tile is the hex the step under way LEAVES, obj->rotation its heading (object_move).
+        int landing = tile_num_in_direction(obj_dude->tile, obj_dude->rotation, 1);
+        if (pending == 1 && rotation != rt_tb_walk_rot) {
+            // Steer: the queued hex turns, if that way is open; else the walk ends with the step under way.
+            int next = tile_num_in_direction(landing, rotation, 1);
+            int newDest = -1;
+            if (obj_blocking_at(obj_dude, next, obj_dude->elevation) == NULL
+                && anim_move_repoint(obj_dude, &rotation, 1, &newDest) == 0) {
+                rt_tb_walk_rot = rotation;
+                rt_tb_walk_dest = newDest;
+            } else {
+                anim_move_truncate(obj_dude);
+                rt_tb_walk_stopping = true;
+            }
+            return;
+        }
+        if (pending == 0 && obj_dude->tile != rt_tb_walk_start) {
+            // (On the hex it set out from, 0 pending is a walk not yet under way, not its last step.)
+            // One hex more while the stick points on, if he can pay for it after the step under way (it is
+            // paid at its crossing; a walk that would only reach 0 AP there ends there by itself).
+            int next = tile_num_in_direction(landing, rotation, 1);
+            if (budget - perHex > 0 && obj_blocking_at(obj_dude, next, obj_dude->elevation) == NULL
+                && anim_extend_move(obj_dude, rotation, 1) == 0) {
+                rt_tb_walk_rot = rotation;
+                rt_tb_walk_dest = next;
+            }
+        }
+        return;
+    }
+
+    if (!canStart || anim_busy(obj_dude) != 0 || critter_is_prone(obj_dude)) {
+        return;
+    }
+    if (budget <= 0) {
+        return; // 0 AP stops him (combat_input ends the turn on it this very frame)
+    }
+
+    // A straight segment as far as the hexes are open (the step mover's rule: stop AT the wall, never route
+    // round it -- a path he did not point at would cost AP he did not mean to spend).
+    int want = RT_STICK_SEGMENT_TILES;
+    int afford = budget / perHex > 0 ? budget / perHex : 1; // a crippled leg still makes its one hex (the original)
+    if (want > afford) {
+        want = afford;
+    }
+    int dist = 0;
+    int dest = obj_dude->tile;
+    for (int i = 0; i < want; i++) {
+        int next = tile_num_in_direction(dest, rotation, 1);
+        if (obj_blocking_at(obj_dude, next, obj_dude->elevation) != NULL) {
+            break;
+        }
+        dest = next;
+        dist++;
+    }
+    if (dist == 0) {
+        static int tracedBlockedRot = -1;
+        if (tracedBlockedRot != rotation) {
+            tracedBlockedRot = rotation;
+            rt_tb_pad_trace("stick", "walk", NULL, false, "blocked");
+        }
+        return;
+    }
+
+    if (run) {
+        rt_run_drops_sneak("tb-step");
+    }
+    // The original's own walk: dude_move / dude_run register this way, with his AP as the cap (gmouse).
+    if (register_begin(ANIMATION_REQUEST_RESERVED) != 0) {
+        return;
+    }
+    if (run) {
+        register_object_run_to_tile(obj_dude, dest, obj_dude->elevation, budget, 0);
+    } else {
+        register_object_move_to_tile(obj_dude, dest, obj_dude->elevation, budget, 0);
+    }
+    if (register_end() != 0) {
+        return;
+    }
+    rt_tb_walk_on = true;
+    rt_tb_walk_stopping = false;
+    rt_tb_walk_run = run;
+    rt_tb_walk_rot = rotation;
+    rt_tb_walk_dest = dest;
+    rt_tb_walk_start = obj_dude->tile;
+    trace_event(TRACE_INPUT, "tb-pad", "stick -> walk dir=%d hexes=%d run=%d ap=%d free=%d tile=%d",
+        rotation, dist, run ? 1 : 0, obj_dude->data.critter.combat.ap, combat_free_move, obj_dude->tile);
+}
+
+bool combat_rt_tb_cursor_on()
+{
+    return rt_tb_cursor_up;
+}
+
+bool combat_rt_tb_cursor_over_world()
+{
+    int mx;
+    int my;
+    mouse_get_position(&mx, &my);
+    return rt_point_in_world(mx, my);
+}
+
+// The enemy under the pointer (his pixels, else his box), or the nearest within `radius` of his box.
+static Object* rt_tb_cursor_pick(int radius)
+{
+    int mx;
+    int my;
+    mouse_get_position(&mx, &my);
+    if (!rt_point_in_world(mx, my)) {
+        return NULL;
+    }
+    Object* under = object_under_mouse(OBJ_TYPE_CRITTER, false, map_elevation);
+    if (under != NULL && rt_mouse_enemy(under) && rt_is_targetable(under)) {
+        return under;
+    }
+
+    rt_tb_cands_refresh(false);
+    Object* best = NULL;
+    int bestScore = radius * radius + 1;
+    for (int i = 0; i < rt_lock_cand_count(); i++) {
+        Object* critter = rt_lock_cand(i);
+        if (critter->elevation != map_elevation || (critter->flags & OBJECT_HIDDEN) != 0 || !rt_mouse_enemy(critter)
+            || !rt_is_targetable(critter)) {
+            continue;
+        }
+        Rect b;
+        obj_bound(critter, &b);
+        int dx = mx < b.ulx ? b.ulx - mx : (mx > b.lrx ? mx - b.lrx : 0);
+        int dy = my < b.uly ? b.uly - my : (my > b.lry ? my - b.lry : 0);
+        int score = dx * dx + dy * dy;
+        if (score < bestScore) {
+            bestScore = score;
+            best = critter;
+        }
+    }
+    return best;
+}
+
+Object* combat_rt_tb_cursor_target()
+{
+    return rt_tb_cursor_up && !rt_tb_cursor_manual ? rt_tb_cursor_pick(0) : NULL;
+}
+
+// Something the hand does something with: a thing on the ground, a door, a body -- or a bystander, to look at.
+static bool rt_tb_cursor_usable()
+{
+    Object* thing = object_under_mouse(-1, true, map_elevation);
+    if (thing == NULL || thing == obj_dude) {
+        return false;
+    }
+    switch (FID_TYPE(thing->fid)) {
+    case OBJ_TYPE_ITEM:
+    case OBJ_TYPE_CRITTER:
+        return true;
+    case OBJ_TYPE_SCENERY:
+        return proto_action_can_use(thing->pid);
+    }
+    return false;
+}
+
+static void rt_tb_cursor_off(const char* why)
+{
+    if (!rt_tb_cursor_up) {
+        return;
+    }
+    rt_tb_cursor_up = false;
+    rt_tb_cursor_look = false;
+    int mode = gmouse_3d_get_mode();
+    if (mode == GAME_MOUSE_MODE_ARROW || mode == GAME_MOUSE_MODE_CROSSHAIR) {
+        gmouse_3d_set_mode(GAME_MOUSE_MODE_MOVE);
+    }
+    rt_tb_pad_trace("cursor", "off", NULL, true, why);
+}
+
+void combat_rt_tb_cursor_wake(bool stick)
+{
+    if (!combat_rt_tb_fight() || obj_dude == NULL) {
+        return;
+    }
+    rt_tb_cursor_push_ms = get_time();
+    rt_tb_cursor_stick = stick;
+    if (stick) {
+        rt_tb_cursor_manual = false;
+    }
+    if (rt_tb_cursor_up) {
+        return;
+    }
+    rt_tb_cursor_up = true;
+    rt_tb_cursor_manual = false;
+    rt_tb_cursor_look = false;
+    rt_tb_cursor_mode = -1;
+    rt_tb_cursor_tile = obj_dude->tile;
+    Object* from = NULL;
+    if (stick) {
+        // Hidden, it could be anywhere: a mouse's pointer stays where the hand left it, the stick's starts where
+        // he is looked for.
+        rt_tb_cands_refresh(true);
+        if (rt_lock_cand_has(rt_tb_cursor_enemy) && rt_is_targetable(rt_tb_cursor_enemy)
+            && rt_obj_on_screen(rt_tb_cursor_enemy)) {
+            from = rt_tb_cursor_enemy;
+        } else if (rt_obj_on_screen(obj_dude)) {
+            from = obj_dude;
+        }
+        if (from != NULL) {
+            Rect b;
+            obj_bound(from, &b);
+            mouse_set_position((b.ulx + b.lrx) / 2, (b.uly + b.lry) / 2);
+        }
+    }
+    rt_tb_pad_trace("cursor", "on", from, true, stick ? "stick" : "mouse");
+}
+
+bool combat_rt_tb_cursor_edge(bool atEdge)
+{
+    if (!rt_tb_cursor_up || !atEdge) {
+        return false;
+    }
+    // ⚠️ ONLY WHILE IT IS PUSHED THERE: a pointer parked on the edge must not drag the view by itself (his
+    // 2026-10-08 „ta sračka mě tahá kameru stále doleva“). A mouse keeps the original's scroll while in use.
+    bool pushed = rt_tb_cursor_stick ? elapsed_time(rt_tb_cursor_push_ms) < 150 : gamepad_ui_mouse_in_use();
+    if (!pushed) {
+        return false;
+    }
+    rt_tb_cursor_look = true;
+    return true;
+}
+
+// What the pointer is, every frame of his turn it is up (after the stick's step and the lock, before RT).
+static void rt_tb_cursor_tick(bool ready)
+{
+    if (!rt_tb_cursor_up) {
+        return;
+    }
+    if (gamepad_ui_get_controller() == NULL) {
+        rt_tb_cursor_off("no-pad");
+        return;
+    }
+    if (rt_tb_walk_on || obj_dude->tile != rt_tb_cursor_tile) {
+        rt_tb_cursor_off("walk"); // the view follows him again, and A is the prompt's where he stops
+        return;
+    }
+    if (!ready || radial_wheel_is_open()) {
+        return;
+    }
+    int mode = gmouse_3d_get_mode();
+    if (mode > GAME_MOUSE_MODE_CROSSHAIR) {
+        rt_tb_cursor_mode = -1; // a rope or a skill is armed: that cursor is its own
+        return;
+    }
+    if (!rt_tb_cursor_stick && rt_tb_cursor_mode != -1 && mode != rt_tb_cursor_mode) {
+        rt_tb_cursor_manual = true; // the mouse's right button, the original's own switch
+    }
+    if (rt_tb_cursor_manual || !combat_rt_tb_cursor_over_world()) {
+        return;
+    }
+
+    Object* enemy = rt_tb_cursor_pick(0);
+    int want = enemy != NULL ? GAME_MOUSE_MODE_CROSSHAIR
+        : rt_tb_cursor_usable() ? GAME_MOUSE_MODE_ARROW
+                                : GAME_MOUSE_MODE_MOVE;
+    if (want != rt_tb_cursor_mode || (enemy != NULL && enemy != rt_tb_cursor_enemy)) {
+        rt_tb_pad_trace("cursor", enemy != NULL ? "enemy" : want == GAME_MOUSE_MODE_ARROW ? "thing" : "ground", enemy,
+            true, NULL);
+    }
+    if (mode != want) {
+        gmouse_3d_set_mode(want);
+    }
+    rt_tb_cursor_mode = want;
+    if (enemy != NULL) {
+        rt_tb_cursor_enemy = enemy;
+        gmouse_3d_show_to_hit(enemy);
+    }
+}
+
+// LT, the right stick, RT and R3 -- in the original's fight on his turn (`ready`: the bar is his and the body
+// free) and between fights, where RT on someone opens the fight with the dude's attack (combat_attack_this
+// -> combat(), the original's own way in; main.cc runs this from the main loop's top level, since the whole
+// fight then runs inside it).
+static void rt_tb_aim_tick(bool ready)
+{
+    SDL_GameController* pad = gamepad_ui_get_controller();
+
+    // The lock stays honest: one gone dead (or off this floor) hops to the nearest enemy close by, else
+    // goes; one who walked off past RT_LOCK_DROP_DIST goes.
+    if (rt_lock_target != NULL) {
+        if (!rt_is_targetable(rt_lock_target) || rt_lock_target->elevation != obj_dude->elevation) {
+            Object* was = rt_lock_target;
+            rt_tb_cands_refresh(true);
+            Object* next = rt_nearest_hostile_lockable();
+            rt_lock_target = next != NULL && obj_dist(obj_dude, next) <= RT_LOCK_HOP_DIST ? next : NULL;
+            rt_tb_pad_trace("lock", rt_lock_target != NULL ? "hop" : "drop", rt_lock_target, rt_lock_target != NULL,
+                was != NULL && critter_is_dead(was) ? "dead" : "gone");
+        } else if (obj_dist(obj_dude, rt_lock_target) > RT_LOCK_DROP_DIST) {
+            rt_lock_target = NULL;
+        }
+    }
+
+    // LT held = aim: a fresh press locks what is in front, enemies first (lt-lock-pick); a hold that has already
+    // aimed takes enemies only when its target dies; letting go drops a lock LT took.
+    bool ltAim = gamepad_ui_aim_trigger_held();
+    bool ltEdge = ltAim && !rt_tb_prev_lt;
+    rt_tb_prev_lt = ltAim;
+    if (!ltAim) {
+        rt_lt_hold_aimed = false;
+    }
+    if (ltAim && rt_lock_target == NULL) {
+        // The press picks from the critters as they stand now; a hold with nothing to take asks again at the
+        // list's own pace (a map's critters gathered every frame would be a cost for nothing).
+        rt_tb_cands_refresh(ltEdge);
+        rt_lock_target = rt_lock_pick_initial(rt_lt_hold_aimed ? 2 : 0);
+        if (rt_lock_target != NULL) {
+            rt_lt_hold_aimed = true;
+            rt_tb_lt_owns_lock = true;
+            gsound_play_sfx_file("ib1p1xx1");
+            rt_tb_pad_trace("LT", "lock", rt_lock_target, true, NULL);
+        }
+    } else if (!ltAim && rt_tb_lt_owns_lock) {
+        rt_tb_lt_owns_lock = false;
+        if (rt_lock_target != NULL) {
+            gsound_play_sfx_file("iisxxxx1");
+            rt_tb_pad_trace("LT", "unlock", rt_lock_target, true, NULL);
+            rt_lock_target = NULL;
+        }
+    }
+    if (rt_lock_target == NULL) {
+        rt_tb_lt_owns_lock = false;
+        rt_lock_push_anchor = NULL;
+    } else {
+        rt_lock_last_target = rt_lock_target;
+    }
+
+    // The right stick steps the lock while it is up (rt_directional_lock, anchored on the one locked when the
+    // push began), as in realtime.
+    if (rt_lock_target != NULL && pad != NULL && ready) {
+        float rx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX) / RT_GAMEPAD_AXIS_MAX;
+        float ry = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY) / RT_GAMEPAD_AXIS_MAX;
+        float rmag = sqrtf(rx * rx + ry * ry);
+        if (rmag > RT_LOCK_CYCLE_THRESHOLD) {
+            if (rt_lock_push_anchor == NULL) {
+                rt_lock_push_anchor = rt_lock_target;
+            }
+            rt_tb_cands_refresh(false);
+            if (rt_directional_lock(rx, ry)) {
+                gsound_play_sfx_file("ib1p1xx1");
+                rt_tb_pad_trace("RS", "lock-step", rt_lock_target, true, NULL);
+            }
+        } else if (rmag < RT_LOCK_CYCLE_THRESHOLD * 0.5f) {
+            rt_lock_push_anchor = NULL;
+        }
+    }
+
+    // A lock has the pointer from here (its own crosshair below, so ours goes first).
+    if (rt_lock_target != NULL) {
+        rt_tb_cursor_off("lock");
+    }
+
+    // WHAT RT WILL HIT, ON SCREEN: the pointer glued on the locked one in the original's attack cursor, and
+    // its chance over him every frame (the original paints it only after the pointer rests 250 ms, which a
+    // glued one never does). The CROSSHAIR mode also lights the original's target outlines in a fight
+    // (combat_outline_on). Back to MOVE when the lock goes, only if it was ours.
+    if (rt_lock_target != NULL) {
+        if (rt_obj_on_screen(rt_lock_target)) {
+            Rect bounds;
+            obj_bound(rt_lock_target, &bounds);
+            mouse_set_position((bounds.ulx + bounds.lrx) / 2, (bounds.uly + bounds.lry) / 2);
+        }
+        if (gmouse_3d_get_mode() != GAME_MOUSE_MODE_CROSSHAIR) {
+            gmouse_3d_set_mode(GAME_MOUSE_MODE_CROSSHAIR);
+            rt_lock_set_crosshair = true;
+        }
+        if (gmouse_3d_get_mode() == GAME_MOUSE_MODE_CROSSHAIR) {
+            gmouse_3d_show_to_hit(rt_lock_target);
+        }
+    } else if (rt_lock_set_crosshair) {
+        if (gmouse_3d_get_mode() == GAME_MOUSE_MODE_CROSSHAIR) {
+            gmouse_3d_set_mode(GAME_MOUSE_MODE_MOVE);
+        }
+        rt_lock_set_crosshair = false;
+    }
+
+    rt_tb_cursor_tick(ready);
+
+    // RT and R3 on their PRESS: one press, one attack. Each must have come up inside this turn first.
+    bool rtNow = gamepad_ui_attack_held();
+    bool rtEdge = rtNow && !rt_tb_prev_rt;
+    rt_tb_prev_rt = rtNow;
+    if (!rtNow) {
+        rt_tb_rt_armed = true;
+    }
+    bool r3Now = pad != NULL && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK) != 0;
+    bool r3Edge = r3Now && !rt_tb_prev_r3;
+    rt_tb_prev_r3 = r3Now;
+    if (!r3Now) {
+        rt_tb_r3_armed = true;
+    }
+
+    if (rtEdge && rt_tb_rt_armed) {
+        if (!ready) {
+            rt_tb_pad_trace("RT", "attack", rt_lock_target, false, "busy");
+        } else {
+            int hitMode = rt_player_hit_mode();
+            Object* target = rt_tb_attack_target(hitMode);
+            if (target == NULL) {
+                gsound_play_sfx_file("iisxxxx1");
+                rt_tb_pad_trace("RT", "attack", NULL, false, "no-target");
+            } else {
+                // The original's click on him in the attack cursor: its AP, range, ammo and aim messages, the
+                // called-shot window for an AIMED slot -- and out of a fight, the fight, he first.
+                rt_tb_pad_trace("RT", "attack", target, true,
+                    rt_lock_target == target ? "lock" : rt_tb_cursor_up && rt_tb_cursor_pick(RT_MOUSE_AIM_RADIUS) == target ? "cursor"
+                                                                                                                         : "pick");
+                combat_attack_this(target);
+                // Out of a fight the whole fight has just run inside that call (the map may even have changed):
+                // nothing measured above is true any more.
+                return;
+            }
+        }
+    }
+
+    if (r3Edge && rt_tb_r3_armed) {
+        int hitMode = rt_player_hit_mode();
+        if (!ready) {
+            rt_tb_pad_trace("R3", "called-shot", rt_lock_target, false, "busy");
+        } else if (!item_w_called_shot(obj_dude, hitMode)) {
+            // A burst, a flamer, Fast Shot: the original offers no aimed mode for it either.
+            gsound_play_sfx_file("iisxxxx1");
+            rt_tb_pad_trace("R3", "called-shot", NULL, false, "weapon");
+        } else {
+            Object* target = rt_tb_attack_target(hitMode);
+            if (target == NULL) {
+                gsound_play_sfx_file("iisxxxx1");
+                rt_tb_pad_trace("R3", "called-shot", NULL, false, "no-target");
+            } else {
+                // The original's window, its pad navigation, the aimed price; out of a fight the fight opens
+                // and its first attack asks the same window (combat_tb_called_shot).
+                rt_tb_pad_trace("R3", "called-shot", target, true, rt_lock_target == target ? "lock" : "pick");
+                int loc = combat_tb_called_shot(target, gamepad_ui_aim_part());
+                trace_event(TRACE_INPUT, "tb-pad", "R3 -> called-shot result=%d", loc);
+            }
+        }
+    }
+}
+
+// The camera on his turn and in the fight's waits: the world layer's follow camera, ticked here because
+// combat_rt_update is frozen for the fight -- while the pad drives (rt_tb_pad_drives); a mouse player has the
+// original's edge scroll instead (gmouse_check_scrolling asks combat_rt_follow_cam_on).
+void combat_rt_tb_cam_tick()
+{
+    if (!combat_rt_tb_fight() || obj_dude == NULL) {
+        return;
+    }
+    unsigned int now = get_time();
+    float dt = rt_tb_cam_ms != 0 ? (now - rt_tb_cam_ms) / 1000.0f : 0.0f;
+    rt_tb_cam_ms = now;
+    if (dt > 0.1f) {
+        dt = 0.1f;
+    }
+    if (!rt_tb_pad_drives()) {
+        return;
+    }
+    if (combat_rt_script_ui_locked()) {
+        rt_cam_last_tile = -1;
+    } else {
+        rt_follow_cam(dt);
+    }
+}
+
+// RT and R3 must be let go first: one held already is no press.
+static void rt_tb_presses_rearm()
+{
+    SDL_GameController* pad = gamepad_ui_get_controller();
+    rt_tb_prev_rt = gamepad_ui_attack_held();
+    rt_tb_rt_armed = !rt_tb_prev_rt;
+    rt_tb_prev_r3 = pad != NULL && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK) != 0;
+    rt_tb_r3_armed = !rt_tb_prev_r3;
+}
+
+void combat_rt_tb_turn_begin()
+{
+    if (!combat_rt_tb_fight() || obj_dude == NULL) {
+        return;
+    }
+    SDL_GameController* pad = gamepad_ui_get_controller();
+    float x = pad != NULL ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) / RT_GAMEPAD_AXIS_MAX : 0.0f;
+    float y = pad != NULL ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) / RT_GAMEPAD_AXIS_MAX : 0.0f;
+    rt_tb_stick_armed = x * x + y * y <= RT_GAMEPAD_DEADZONE * RT_GAMEPAD_DEADZONE;
+    rt_tb_presses_rearm();
+    rt_tb_stick_sector = -1;
+    rt_tb_walk_forget();
+}
+
+void combat_rt_tb_turn_tick(bool ready)
+{
+    if (!combat_rt_tb_fight() || obj_dude == NULL) {
+        return;
+    }
+    // His walk is extended even with the bar off -- it is his own sequence that turned it off (combat_anim_begin).
+    rt_tb_stick_tick(ready);
+    rt_tb_aim_tick(ready);
+    combat_rt_tb_cam_tick();
+}
+
+void combat_rt_tb_turn_end()
+{
+    rt_tb_cursor_off("turn");
+    // The walk may still be finishing its last paid hex in combat_turn_run: it is the original's now.
+    rt_tb_walk_forget();
+    rt_tb_stick_sector = -1;
+}
+
+void combat_rt_tb_world_tick()
+{
+    if (!combat_rt_turn_based() || obj_dude == NULL || isInCombat() || map_is_loading()) {
+        return;
+    }
+    // A screen, a conversation or a script's scene has the pad (as the realtime poll stands aside for them):
+    // the lock is neither kept glued nor taken, and nothing is pressed into the world under them.
+    if (gamepad_ui_menu_active() || dialog_active() || inven_any_open() || combat_rt_script_ui_locked()) {
+        return;
+    }
+    bool ready = intface_is_enabled() && !radial_wheel_is_open() && rt_is_combatant(obj_dude);
+    rt_tb_aim_tick(ready);
+}
+
 void combat_rt_update(float dt)
 {
     if (obj_dude == NULL) {
@@ -25044,6 +27302,8 @@ void combat_rt_update(float dt)
     // combat.ap and the pending attack, and nothing here may touch them. A Turn-based fight blocks inside
     // _combat(), so this does not even run during one -- except on the frame a loaded mid-fight save resumes it
     // (rt_world_live).
+    // A mode chosen in the pause menu or MODS takes over here, on the first frame no fight is on.
+    rt_combat_mode_switch_tick();
     bool realtime = rt_realtime;
 
     if (realtime) {
@@ -25103,6 +27363,7 @@ void combat_rt_update(float dt)
     if (squadSlow < 1.0f) {
         dt *= squadSlow;
     }
+    dt *= rt_perfect_rate(); // ...and a perfect dodge's slow motion, the same way
 
     rt_clock += dt;
 
@@ -25204,6 +27465,10 @@ void combat_rt_update(float dt)
     // any more (a ladder, a flight of stairs). See rt_dude_pose_reconcile.
     rt_dude_pose_reconcile(dt);
 
+    // THE DODGE, ahead of the stick: a dodge asked for this frame takes the body before a walk does, and
+    // a running slide moves it (the stick waits while it runs).
+    rt_dodge_tick();
+
     combat_rt_poll_gamepad();
 
     // Open a queued tap-A world-loot target here (main-loop context). These just
@@ -25263,6 +27528,22 @@ void combat_rt_update(float dt)
             }
         }
         rt_script_ui_lock_tick();
+        // ⚠️ HE DOES NOT STAY ON THE GROUND OUT OF A FIGHT (from the Fallout 1 fork). The original gets him up as its
+        // fight ends (_combat_over), realtime in rt_reaction_tick, which does not run here: a save realtime made while he
+        // lay knocked down, or a map left that way with the switch waiting, held him there until the next fight. (A map's
+        // load stands him up by itself and leaves the flag, which alone stops him just the same: only the flag goes
+        // then.) A knockout is not this: its own event wakes him.
+        if (rt_world_live() && !combat_rt_script_ui_locked() && !critter_is_dead(obj_dude) && anim_busy(obj_dude) == 0
+            && (obj_dude->data.critter.combat.results & (DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT)) == DAM_KNOCKED_DOWN) {
+            int pose = FID_ANIM_TYPE(obj_dude->fid);
+            if (pose >= FIRST_KNOCKDOWN_AND_DEATH_ANIM && pose <= LAST_KNOCKDOWN_AND_DEATH_ANIM) {
+                rt_stand_up(obj_dude);
+            } else {
+                obj_dude->data.critter.combat.results &= ~(DAM_KNOCKED_DOWN | DAM_LOSE_TURN);
+                trace_event(TRACE_FLOW, "standup", "id=%d pid=%d on-his-feet anim=%d t=%.2f", obj_dude->id, obj_dude->pid,
+                    pose, rt_clock);
+            }
+        }
         // The un-stick below, between fights only: in one the original disables the bar for every turn
         // that is not his and for his own swings, and that is the rule, not a stuck lock.
         if (rt_world_live() && anim_busy_blocking(obj_dude) == 0 && !intface_is_enabled() && !combat_rt_script_ui_locked()) {
@@ -25554,6 +27835,11 @@ void combat_rt_update(float dt)
                 rt_flame_filter(f);
                 heavyReaction = (f->ctd.defenderFlags & (DAM_DEAD | DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT | DAM_ON_FIRE)) != 0;
             }
+            // ...and the dodge's i-frames on the dude, whatever the weapon -- a blast aside (rt_dodge_filter).
+            bool dodgedHit = rt_dodge_filter(f, attackType, thrown, explosive);
+            if (dodgedHit) {
+                heavyReaction = (f->ctd.defenderFlags & (DAM_DEAD | DAM_KNOCKED_DOWN | DAM_KNOCKED_OUT | DAM_ON_FIRE)) != 0;
+            }
 
             // Settle lethality against the defender's hp as it is NOW, before anything downstream
             // reads the flags. Fire-time lethality is measured against the hp the defender had when
@@ -25632,7 +27918,8 @@ void combat_rt_update(float dt)
                     f->ctd.defender->id, f->ctd.defender->pid, f->attacker != NULL ? f->attacker->id : -1,
                     f->blastRadius, rt_clock);
             }
-            bool reactionRegistered = farMiss ? false : action_defender_reaction(&f->ctd);
+            // A blow the dodge made a miss plays no dodge of its own on him: he is dodging already.
+            bool reactionRegistered = (farMiss || dodgedHit) ? false : action_defender_reaction(&f->ctd);
 
             // ...and every critter the blow caught beside it (a burst's cone, a blast's ring), on
             // the same beat. They used to be registered at FIRE time, before anything was decided,
@@ -25738,6 +28025,7 @@ void combat_rt_update(float dt)
 
     // Bullets in the air: repaint their streaks (rt_tracers_tick).
     rt_tracers_tick();
+    rt_trails_tick(); // ...and the fading copies behind rockets, plasma and laser bolts
     // ...and the rings where the blasts will go off, after the commits above took the ones that went off.
     rt_blast_rings_tick();
     // ...and the squad's focus (SQUAD ORDERS): over when its target died or left the floor, its chevron with it.
@@ -25945,7 +28233,12 @@ void combat_rt_update(float dt)
     // behaviour closed it by forcing him onto the standing curve; this mode closes it by putting
     // him on the standing curve DIRECTLY while the latch is up, moving or not. The pool then always
     // climbs, the latch always clears, and the walk is a penalty rather than a trap.
-    bool dudeOnMovingCurve = (dudeWalking || dudeRunning)
+    // ⚠️ AND THE DODGE'S SLIDE IS MOVING (review 2026-11-30). Its art is the duck (ANIM_DODGE_ANIM), neither a walk nor a
+    // run, so it read as standing: the fastest refill at contact and the Bonus Move reserve topping up, through two hexes
+    // in a quarter of a second -- every dodge near an enemy came back ~0.3 AP cheaper than its 2. The moving curve, then,
+    // and no reserve refill; but no walk or run drain either (below): its RT_DODGE_AP are what the slide costs.
+    bool dudeDodging = dudeInFight && rt_dodge_owns_body();
+    bool dudeOnMovingCurve = (dudeWalking || dudeRunning || dudeDodging)
         && !(rt_move_blocked && rt_ap_empty_walks);
     float regenDt = dt * rt_proximity_regen_mult(dudeEnemyDist, dudeOnMovingCurve, true);
 
@@ -25964,7 +28257,7 @@ void combat_rt_update(float dt)
         rt_bonus_move_regen = 0.0f;
     } else {
         int bonusMoveBefore = rt_bonus_move_ap;
-        float bonusMoveDt = (dudeWalking || dudeRunning) ? 0.0f : regenDt;
+        float bonusMoveDt = (dudeWalking || dudeRunning || dudeDodging) ? 0.0f : regenDt;
         if (bonusMoveDt > 0.0f && rt_bonus_move_refill != RT_BONUS_MOVE_REFILL_FAST && bonusMoveMax > 0) {
             // A turn's worth (MODS "Bonus Move"): rt_regen_ap adds a point per regen interval of dt, so dt scaled by
             // reserve / pool brings the whole reserve back in the time the whole pool takes at the base rate -- the
@@ -26200,10 +28493,23 @@ int combat_rt_critter_ap(Object* critter)
     return -1;
 }
 
+// ⚠️ IN A TURN-BASED FIGHT THE PAD PAYS THE ORIGINAL'S AP (MODS "Combat"). The pad's every price -- a stimpak,
+// a reload, the weapon wheel, armour, an explosive -- asks and pays through these three, and the realtime pool
+// is not running there: it would read full and charge nothing. So inside the original's fight they are the
+// dude's own combat.ap, and a payment shows on the strip at once, as the original's own deductions do
+// (interfaceRenderActionPoints from the inventory and the hand). Bonus Move is movement's only (animation.cc),
+// never paid out here.
+static bool rt_tb_pays()
+{
+    return rt_enabled && !rt_realtime && isInCombat() && obj_dude != NULL;
+}
+
 int combat_rt_player_ap()
 {
-    // ⚠️ THE PAD'S PRICE IN A TURN-BASED FIGHT GOES HERE, FIRST (MODS "Combat", the pad's step D6): there it is the
-    // dude's own combat.ap, as Fallout 1's rt_tb_pays reads it.
+    if (rt_tb_pays()) {
+        int ap = obj_dude->data.critter.combat.ap;
+        return ap > 0 ? ap : 0;
+    }
 
     // Turn-based out of a fight: the realtime pool does not run there (nothing drains or refills it), and the
     // original prices nothing out of a fight -- full, whatever was left in it.
@@ -26298,6 +28604,17 @@ void combat_rt_zero_ap(Object* critter)
 // player's own move cut short). Out of a fight the pool is held full anyway, so nothing to return.
 void combat_rt_refund_ap(int amount)
 {
+    // Turn-based: only into the turn that paid it -- his AP between turns are the original's to set.
+    if (rt_tb_pays()) {
+        if (amount > 0 && combat_whose_turn() == obj_dude) {
+            int maxAp = combat_rt_player_max_ap();
+            int ap = obj_dude->data.critter.combat.ap + amount;
+            obj_dude->data.critter.combat.ap = ap > maxAp ? maxAp : ap;
+            intface_update_move_points(obj_dude->data.critter.combat.ap, combat_free_move);
+        }
+        return;
+    }
+
     if (!rt_engaged || amount <= 0) {
         return;
     }
@@ -26332,6 +28649,18 @@ static void rt_drain_standup_ap(Object* critter)
 
 bool combat_rt_spend_ap(int cost)
 {
+    if (rt_tb_pays()) {
+        if (cost <= 0) {
+            return true;
+        }
+        if (obj_dude->data.critter.combat.ap < cost) {
+            return false;
+        }
+        obj_dude->data.critter.combat.ap -= cost;
+        intface_update_move_points(obj_dude->data.critter.combat.ap, combat_free_move);
+        return true;
+    }
+
     if (!rt_engaged) {
         return true;
     }
@@ -27000,6 +29329,7 @@ void combat_rt_notify_objects_freed()
         combat_clear_pending_attack();
     }
     rt_abandon_encounter(); // map has unloaded -- also clears any queued escape transition
+    rt_tb_cand_count = 0; // the Turn-based lock's critters went with the map
 
     // Every body in the table is about to be freed. obj_remove_all calls us at its TOP, so this
     // runs while the pointers are still valid -- and after it the table is empty, which is what
@@ -27085,6 +29415,7 @@ void combat_rt_notify_critter_removed(Object* removed)
     rt_shot_tail_drop(removed);
 
     // Drop combat_rt's own cached pointers.
+    rt_tb_cands_forget(removed);
     if (rt_squad_focus == removed) {
         rt_focus_clear("gone"); // the chevron is erased by its tick, from its own tile and offset
     }

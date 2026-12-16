@@ -28,14 +28,14 @@ tap 9400 B
 note 11500 the world should be back
 
 # the checks (run.js)
-# 29 rows in ctrl_lines (BACK hold's run to an exit, LT + D-pad's squad orders and LT + A's squad command
-# included), 3 of them blank spacers; about 220x396 on a PC (font 101), the menu is 164x217
-expect \[FLOW/controls-open\] rows=26 size=\d+x\d+
+# 30 rows in ctrl_lines (BACK hold's run to an exit, LT + D-pad's squad orders, LT + A's squad command and, since
+# 2026-11-30, B + stick's dodge included), 3 of them blank spacers; about 220x408 on a PC (font 101), the menu is 164x217
+expect \[FLOW/controls-open\] rows=27 size=\d+x\d+
 expect-count 2 \[FLOW/controls-open\]
 expect \[FLOW/controls-closed\] by=b
 expect \[FLOW/controls-closed\] by=y
 expect-not \[FLOW/controls-closed\] by=esc
-expect \[FLOW/autotest\] modal win=\d+ at=\d+,\d+ size=2\d\dx3\d\d inv=0 options=1
+expect \[FLOW/autotest\] modal win=\d+ at=\d+,\d+ size=2\d\dx4\d\d inv=0 options=1
 # the B that closed the list left the pause menu on top, not the world
 expect \[FLOW/autotest\] modal win=\d+ at=\d+,\d+ size=164x217 inv=0 options=1 talk=0 t=4[4-9]\d\d
 expect-not \[FLOW/autotest\] modal none t=[2-8]\d\d\d

@@ -1,0 +1,36 @@
+# TURN-BASED: AN ENCOUNTER'S TEAM FIGHT SAVED MID-FIGHT (MODS "Combat" Turn-based, review 2026-11-30). Two groups set on
+# each other as wmSetupRandomEncounter sets them (teamfight: whoHitMe pair, _caiSetupTeamCombat, the locked combat
+# request) open an original fight -- three knife raiders a side, the dude well out of it. On his turn START held is the
+# quick save. The realtime chunk keeps which two teams fight (RTTF), Turn-based or not, so a Realtime load can set them
+# on each other again (rt-load-tbteamfight); a Turn-based load reads it past. Nobody fights the dude: no RTFH record.
+# ⚠️ Overwrites build/Release/data/SAVEGAME/SLOT01 -- run the pair through scratchpad f2tb/fixlist.sh, which puts the
+# folder's own back.
+name tb-teamfight-save
+map DESERT1.MAP
+seed 1
+duration 30
+cfg realtime_combat 0
+dude tile 15100 rot 2
+dude hp 300
+
+spawn 16777455 21110 rot 2 wield 4 team 50 hp 60
+spawn 16777455 21112 rot 2 wield 4 team 50 hp 60
+spawn 16777455 21310 rot 2 wield 4 team 50 hp 60
+spawn 16777455 21118 rot 5 wield 4 team 51 hp 60
+spawn 16777455 21120 rot 5 wield 4 team 51 hp 60
+spawn 16777455 21318 rot 5 wield 4 team 51 hp 60
+teamfight 50 51
+
+wait 0 turn 25000
+note +300 start-hold-save
+pad +300 START 1
+pad +1000 START 0
+note +3000 saved
+
+expect autotest\] start combat=tb
+expect team-fight-note\] map=0 elev=0 atkTeam=51 defTeam=50
+expect \[COMBAT/tb-begin\] resume=0
+expect save-slot\] slot=1 desc=Quick Save rc=0
+expect team-fight-save\] map=0 elev=0 atkTeam=51 defTeam=50
+expect \[STATE/fight-save\] map=0 elev=0 n=0
+expect-not WARN/autotest\] wait-timeout

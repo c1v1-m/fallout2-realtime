@@ -49,6 +49,7 @@
 // Realtime (fallout1-ce's combat.cc changes, ported). The modules speak F1 names; their headers
 // bring the translation layer with them.
 #include "rt/game/combat_rt.h"
+#include "rt/game/fight_hud.h"
 #include "rt/game/game_trace.h"
 #include "rt/game/gamepad_ui.h"
 #include "rt/game/interact_prompt.h"
@@ -2105,9 +2106,12 @@ int combatLoad(File* stream)
     if (fileReadUInt32(stream, &gCombatState) == -1) return -1;
 
     // RESCUE FOR A SAVE TAKEN MID-FIGHT (fallout1-ce combat_load). Realtime saves no turn-based block
-    // (see combatSave), so one is only met in a save from the original game: it is READ PAST to keep
-    // the stream aligned, never matched against the map; the warm bit is dropped, and the load carries
-    // on as an ordinary out-of-combat one. The fight resumes the realtime way once the game runs.
+    // (see combatSave), so one is only met in a save from the original game or from MODS "Combat"
+    // Turn-based: it is READ PAST to keep the stream aligned, never matched against the map; the warm bit
+    // is dropped, and the load carries on as an ordinary out-of-combat one. Who was fighting the dude
+    // comes back through the realtime chunk instead -- a Turn-based save writes its fight there too (RTFH
+    // from the original's combatants, RTTF for an encounter's two groups) -- and fights on once the game
+    // runs. A save of the original game has no such chunk: its enemies come back neutral.
     // Fallout 2: the block also holds four ints of AI info per critter. A sanity bound on list_total,
     // because a nonsense count would misalign every later chunk.
     if (isInCombat() && combat_rt_enabled()) {
@@ -2948,7 +2952,18 @@ void _combat_over_from_load()
 {
     _combat_over();
     gCombatState = 0;
-    _combat_end_due_to_load = 1;
+
+    // The flag is a message to the original fight loop the load interrupts: _combat_input reads it when the
+    // load returns, and the end of _combat() clears it. With no such loop on the stack nobody would ever read
+    // it (MODS "Combat": a REALTIME fight's warm bit makes isInCombat() true here, and _combat() never loops in
+    // Realtime), so it stayed set, and the first original fight after a switch to Turn-based ended the dude's
+    // first turn at once as if a load had ended it -- no _combat_over, the game left "in combat" with no loop.
+    // GameMode's kCombat is _combat()'s own scope marker: on exactly while its loop runs.
+    bool loop = GameMode::isInGameMode(GameMode::kCombat);
+    if (loop) {
+        _combat_end_due_to_load = 1;
+    }
+    trace_event(TRACE_FLOW, "combat-over-load", "loop=%d", loop ? 1 : 0);
 }
 
 // Give exp for destroying critter.
@@ -3240,7 +3255,9 @@ void _combat_turn_run()
         // (MODS "Combat" Turn-based: the enemies' turns -- and the dude's own swings and steps -- play out
         // in this loop and the AI's waits on it. The pad takes no input here: a press made now is dropped,
         // not queued for his turn or for after the fight. The pad's own mouse hook runs inside _process_bk
-        // above; anything else it needs during these waits -- its camera -- hooks in HERE, the pad's step.)
+        // above; anything else it needs during these waits hooks in HERE.)
+        // Only the pad's camera does (gamepad_ui_tb_wait_tick): his last steps after his AP ran out play here.
+        gamepad_ui_tb_wait_tick();
 
         renderPresent();
         sharedFpsLimiter.throttle();
@@ -3250,12 +3267,31 @@ void _combat_turn_run()
 // Why the dude's last turn loop ended (_combat_input), for the Turn-based trace ([COMBAT/tb-turn-end]).
 static const char* combat_input_why = "end-turn";
 
+// MODS "Combat" Turn-based: the dude's input loop is open (_combat_input) -- his turn, the one place the pad
+// may act in a fight -- and how many of them there have been, so a test can wait for the NEXT one.
+static bool combat_tb_input_open = false;
+static int combat_tb_input_serial = 0;
+
+// MODS "Combat" Turn-based, the pad's R3: a fight R3 opened makes its opening attack a called shot too
+// (_combat_turn hands it on), the way an AIMED slot's click out of a fight does in the original.
+static int combat_tb_opening_called = -1;
+
+// ...and while its attack is priced: _combat_attack takes the slot's own aiming for a shot that ends on the torso
+// (a miss lands there, or the torso was the pick), and a slot on single would price an R3 shot as unaimed.
+static bool combat_tb_force_aim = false;
+
+static int combat_attack_this_impl(Object* target, int calledLocation);
+
 // 0x4227F4
 static int _combat_input()
 {
     ScopedGameMode gm(GameMode::kPlayerTurn);
 
     combat_input_why = "end-turn";
+
+    combat_tb_input_serial++;
+    combat_tb_input_open = true;
+    gamepad_ui_tb_turn_begin();
 
     while ((gCombatState & COMBAT_STATE_0x02) != 0) {
         sharedFpsLimiter.mark();
@@ -3311,11 +3347,15 @@ static int _combat_input()
         // combat_rt_update do not run until _combat() returns, only the pad's mouse hook (inside inputGetInput)
         // does. A controller's turn -- walking for AP, the lock and RT, the wheels, the END TURN press -- is
         // pumped from HERE, after the keys above and before the frame is presented, and only while it is his
-        // turn (this loop); enemy turns spin in _combat_turn_run and take no pad input. (The pad's step, D6.)
+        // turn (this loop); enemy turns spin in _combat_turn_run and take no pad input.
+        gamepad_ui_tb_turn_tick();
 
         renderPresent();
         sharedFpsLimiter.throttle();
     }
+
+    combat_tb_input_open = false;
+    gamepad_ui_tb_turn_end();
 
     int v4 = _game_user_wants_to_quit;
     if (_game_user_wants_to_quit == 1) {
@@ -3336,6 +3376,66 @@ static int _combat_input()
     return 0;
 }
 
+bool combat_tb_dude_input_open(int* serial)
+{
+    if (serial != nullptr) {
+        *serial = combat_tb_input_serial;
+    }
+    return combat_tb_input_open && isInCombat();
+}
+
+bool combat_tb_end_pending()
+{
+    return (gCombatState & COMBAT_STATE_0x08) != 0;
+}
+
+bool combat_tb_in_fight(Object* critter)
+{
+    if (critter == nullptr || !isInCombat()) {
+        return false;
+    }
+    for (int index = 0; index < _list_com; index++) {
+        if (_combat_list[index] == critter) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The pad's Hold Right asks this BEFORE it presses anything: combatAttemptEnd itself runs the non-combatants'
+// combat scripts (_combatai_want_to_join) and prints #103 on a refusal, so pressing END COMBAT every time the
+// player only wanted his turn over would both spam the refusal and run those scripts on every turn -- neither of
+// which a vanilla player ending his turn ever causes. So: combatAttemptEnd's own first loop, with its own question
+// (_combatai_want_to_stop -- out of sight, no danger, a turn spent doing nothing all let a foe go, not only death
+// and flight): the first combatant against the dude who fights on, or nullptr when END COMBAT would get past it.
+// Then the pad presses END COMBAT and the original decides the rest (its second loop, the bystanders).
+// ⚠️ want_to_stop pumps _process_bk: never ask from inside the pad's mouse hook.
+Object* combat_tb_foe_fighting_on()
+{
+    if (!isInCombat() || gDude == nullptr) {
+        return nullptr;
+    }
+    // combatAttemptEnd asks nobody when he is on another level.
+    if (_combat_elev != gDude->elevation) {
+        return nullptr;
+    }
+    int dudeTeam = gDude->data.critter.combat.team;
+    for (int index = 0; index < _list_com; index++) {
+        Object* critter = _combat_list[index];
+        if (critter == gDude) {
+            continue;
+        }
+        int critterTeam = critter->data.critter.combat.team;
+        Object* critterWhoHitMe = critter->data.critter.combat.whoHitMe;
+        if (critterTeam != dudeTeam || (critterWhoHitMe != nullptr && critterWhoHitMe->data.critter.combat.team == critterTeam)) {
+            if (!_combatai_want_to_stop(critter)) {
+                return critter;
+            }
+        }
+    }
+    return nullptr;
+}
+
 // 0x422914
 static void _combat_set_move_all()
 {
@@ -3353,6 +3453,29 @@ static void _combat_set_move_all()
         // NOTE: Uninline.
         _combatAIInfoSetLastMove(object, 0);
     }
+}
+
+// See combat.h.
+int combat_tb_order(Object** out, int max)
+{
+    if (_combat_list == nullptr || _list_com <= 0) {
+        return 0;
+    }
+    int at = 0;
+    for (int index = 0; index < _list_com; index++) {
+        if (_combat_list[index] == _combat_turn_obj) {
+            at = index;
+            break;
+        }
+    }
+    int count = 0;
+    for (int k = 0; k < _list_com && count < max; k++) {
+        Object* critter = _combat_list[(at + k) % _list_com];
+        if (critter != nullptr && (critter->data.critter.combat.results & DAM_DEAD) == 0) {
+            out[count++] = critter;
+        }
+    }
+    return count;
 }
 
 // The Turn-based fight's round (MODS "Combat"), 1 from _combat(), for its trace lines.
@@ -3430,7 +3553,10 @@ static int _combat_turn(Object* obj, bool a2)
                 _gmouse_3d_refresh();
 
                 if (_gcsd != nullptr) {
-                    _combat_attack_this(_gcsd->defender);
+                    // A fight the pad's R3 opened: the opening attack is its called shot.
+                    int called = combat_tb_opening_called;
+                    combat_tb_opening_called = -1;
+                    combat_attack_this_impl(_gcsd->defender, called);
                 }
 
                 if (!a2) {
@@ -3651,10 +3777,12 @@ void _combat(CombatStartData* csd)
         // [COMBAT/tb-end]: why the original fight is over -- read before the bookkeeping below resets it.
         if (combat_rt_turn_based()) {
             const char* why;
-            if (tbRoundDone) {
-                why = "should-end";
-            } else if (_combat_end_due_to_load) {
+            // A load first: it empties the lists (gameReset), so the loop above runs out through its round end and
+            // _combat_should_end, as if the round were done.
+            if (_combat_end_due_to_load) {
                 why = "load";
+            } else if (tbRoundDone) {
+                why = "should-end";
             } else if ((gDude->data.critter.combat.results & DAM_DEAD) != 0) {
                 why = "dude-dead";
             } else if (_combat_ending_guy != nullptr) {
@@ -3766,6 +3894,9 @@ int _combat_attack(Object* attacker, Object* defender, int hitMode, int hitLocat
     if (_main_ctd.defenderHitLocation == HIT_LOCATION_TORSO || _main_ctd.defenderHitLocation == HIT_LOCATION_UNCALLED) {
         if (attacker == gDude) {
             interfaceGetCurrentHitMode(&hitMode, &aiming);
+            if (combat_tb_force_aim) {
+                aiming = true; // the pad's R3: a called shot whatever the slot shows (combat_tb_called_shot)
+            }
         } else {
             aiming = false;
         }
@@ -4991,6 +5122,7 @@ static void trace_hit(Attack* attack, Object* victim, int damage, bool hit, bool
     if (victim == nullptr || FID_TYPE(victim->fid) != OBJ_TYPE_CRITTER) {
         return;
     }
+    fight_hud_note_hit(victim, damage, hit, crit); // MODS "Hit numbers"
     Object* attacker = attack->attacker;
     bool attackerIsCritter = attacker != nullptr && FID_TYPE(attacker->fid) == OBJ_TYPE_CRITTER;
     trace_event(TRACE_COMBAT, "hit", "att=%d attPid=%d def=%d defPid=%d hit=%d crit=%d dmg=%d hp=%d dist=%d mode=%d loc=%d extra=%d oops=%d",
@@ -6541,8 +6673,25 @@ bool _combat_to_hit(Object* target, int* accuracy)
 // 0x4267CC
 void _combat_attack_this(Object* target)
 {
+    combat_attack_this_impl(target, -1);
+}
+
+int combat_tb_called_shot(Object* target, int initialLocation)
+{
+    if (initialLocation < 0 || initialLocation >= HIT_LOCATION_SPECIFIC_COUNT) {
+        initialLocation = HIT_LOCATION_TORSO;
+    }
+    return combat_attack_this_impl(target, initialLocation);
+}
+
+// calledLocation -1: the weapon slot's own mode, the original's click. 0 and up: this one attack is a called
+// shot whatever the slot shows (the pad's R3, MODS "Combat" Turn-based), its window opening on that part.
+// Returns the location the attack went to, -2 when a fight was opened instead, -1 when nothing was done (a
+// refusal, the window cancelled).
+static int combat_attack_this_impl(Object* target, int calledLocation)
+{
     if (target == nullptr) {
-        return;
+        return -1;
     }
 
     // Realtime owns the dude's attacks. This legacy path (the crosshair mouse click in game_mouse)
@@ -6550,17 +6699,26 @@ void _combat_attack_this(Object* target)
     // slot -- the attack lock wedges until the watchdog. Route it into combat_rt's intent system.
     if (combat_rt_enabled()) {
         combat_rt_player_attack(target);
-        return;
+        return -1;
     }
 
     if ((gCombatState & 0x02) == 0) {
-        return;
+        return -1;
     }
 
     int hitMode;
     bool aiming;
     if (interfaceGetCurrentHitMode(&hitMode, &aiming) == -1) {
-        return;
+        return -1;
+    }
+
+    // The pad's R3 (Turn-based): this attack is aimed, at the aimed price, whatever mode the slot is on --
+    // when the weapon can aim at all (the caller has asked; a burst or Fast Shot cannot).
+    if (calledLocation >= 0) {
+        if (!critterCanAim(gDude, hitMode)) {
+            return -1;
+        }
+        aiming = true;
     }
 
     MessageListItem messageListItem;
@@ -6579,13 +6737,13 @@ void _combat_attack_this(Object* target)
 
         sfx = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_OUT_OF_AMMO, item, hitMode, nullptr);
         soundPlayFile(sfx);
-        return;
+        return -1;
     case COMBAT_BAD_SHOT_OUT_OF_RANGE:
         messageListItem.num = 102; // Target out of range.
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
             displayMonitorAddMessage(messageListItem.text);
         }
-        return;
+        return -1;
     case COMBAT_BAD_SHOT_NOT_ENOUGH_AP:
         item = critterGetWeaponForHitMode(gDude, hitMode);
         messageListItem.num = 100; // You need %d action points.
@@ -6594,27 +6752,27 @@ void _combat_attack_this(Object* target)
             snprintf(formattedText, sizeof(formattedText), messageListItem.text, actionPointsRequired);
             displayMonitorAddMessage(formattedText);
         }
-        return;
+        return -1;
     case COMBAT_BAD_SHOT_ALREADY_DEAD:
-        return;
+        return -1;
     case COMBAT_BAD_SHOT_AIM_BLOCKED:
         messageListItem.num = 104; // Your aim is blocked.
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
             displayMonitorAddMessage(messageListItem.text);
         }
-        return;
+        return -1;
     case COMBAT_BAD_SHOT_ARM_CRIPPLED:
         messageListItem.num = 106; // You cannot use two-handed weapons with a crippled arm.
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
             displayMonitorAddMessage(messageListItem.text);
         }
-        return;
+        return -1;
     case COMBAT_BAD_SHOT_BOTH_ARMS_CRIPPLED:
         messageListItem.num = 105; // You cannot use weapons with both arms crippled.
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
             displayMonitorAddMessage(messageListItem.text);
         }
-        return;
+        return -1;
     }
 
     if (!isInCombat()) {
@@ -6627,13 +6785,15 @@ void _combat_attack_this(Object* target)
         combat.minDamage = 0;
         combat.maxDamage = INT_MAX;
         combat.overrideAttackResults = 0;
+        combat_tb_opening_called = calledLocation;
         _combat(&combat);
-        return;
+        combat_tb_opening_called = -1;
+        return -2;
     }
 
     if (!aiming) {
         _combat_attack(gDude, target, hitMode, HIT_LOCATION_UNCALLED);
-        return;
+        return HIT_LOCATION_UNCALLED;
     }
 
     if (aiming != 1) {
@@ -6641,9 +6801,13 @@ void _combat_attack_this(Object* target)
     }
 
     int hitLocation;
-    if (calledShotSelectHitLocation(target, &hitLocation, hitMode, HIT_LOCATION_TORSO) != -1) {
+    if (calledShotSelectHitLocation(target, &hitLocation, hitMode, calledLocation >= 0 ? calledLocation : HIT_LOCATION_TORSO) != -1) {
+        combat_tb_force_aim = calledLocation >= 0;
         _combat_attack(gDude, target, hitMode, hitLocation);
+        combat_tb_force_aim = false;
+        return hitLocation;
     }
+    return -1;
 }
 
 // Highlights critters.

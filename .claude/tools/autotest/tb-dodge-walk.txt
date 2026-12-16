@@ -1,0 +1,60 @@
+# TURN-BASED, OUT OF A FIGHT, THE DODGE IS FREE -- AND A FIGHT THAT BEGINS IN THE MIDDLE OF ONE ENDS IT (2026-12-14, both
+# modes in one build). The world layer is the same in both modes, so B + stick dodges here for nothing. The original's
+# fight has no dodge: 40 ms after the second one's stick is let go a raider's attack() opens one (the `hostile` step), and
+# combat_rt_tb_fight_begin ends the slide where it is -- the pose cut, the state and the i-frames gone (timed on a clock
+# the fight stops), the dude on his hex's centre. With 1 hit point the raider runs on its turn, so on his the Right hold
+# is END COMBAT, and the first heartbeats after the fight say that nothing slid in it: the same hex, the same centre.
+# Then a third dodge, whole. Pid 16777455 is the raider whose art holds a knife. `screen` = the presented frame.
+#   1 mid-dodge   2 the raider's turn, the dude standing where the fight caught him   3 his own turn: the same
+name tb-dodge-walk
+map DESERT1.MAP
+seed 1
+duration 16
+cfg realtime_combat 0
+dude tile 20100 rot 2
+dude stat AG 6
+dude stat PE 1
+dude hp 300
+
+spawn 16777455 21700 rot 5 wield 4 team 1 hp 1
+
+# right, whole
+axis 2000 LX 32767
+tap +60 B
+axis +100 LX 0
+screen +20
+# left, the fight in the middle of it
+axis +1500 LX -32767
+tap +60 B
+axis +30 LX 0
+hostile +40 16777455
+screen +600
+wait +0 turn 30000
+screen +300
+pad +200 RIGHT 1
+pad +600 RIGHT 0
+wait +0 peace 15000
+# after the fight, whole again
+axis +2500 LX 32767
+tap +60 B
+axis +100 LX 0
+note +1500 end
+
+expect autotest\] start .*combat=tb
+expect \[ACTION/dodge\] n=1 .*cost=0
+expect \[ACTION/dodge-end\] n=1 why=done moved=2\.00 dist=2
+expect \[ACTION/dodge\] n=2 .*cost=0
+# the fight ends it where it is: the pose cut (now=0), nothing of it left on him (busy=0), on his hex's centre
+expect-count 1 \[ACTION/dodge-end\] n=2
+expect \[ACTION/dodge-end\] n=2 why=tb moved=\d\.\d\d tile=20299 .*now=0 busy=0
+expect \[COMBAT/tb-begin-dude\] tile=20299 from=-?\d+,-?\d+ to=0,0
+# ...and there he is through the fight and after it
+expect-count >=2 autotest\] screen t=\d+ view=\d+ dude=20299
+expect \[COMBAT/tb-turn-end\] round=1 who=DUDE .*tile=20299 why=end-combat
+expect \[STATE/critter\] DUDE pid=\d+ tile=20299 x=0 y=0 .*anim=0 .*busy=0
+expect \[ACTION/dodge\] n=3 .*cost=0
+expect \[ACTION/dodge-end\] n=3 why=done moved=2\.00 dist=2
+expect-not \[ACTION/dodge-refused\]
+expect-not \[FLOW/combat-enter\]
+expect-count 3 autotest\] screen t=
+expect-not WARN/autotest\] wait-timeout

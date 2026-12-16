@@ -1,6 +1,7 @@
 #include "win32.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <SDL.h>
 
@@ -30,14 +31,26 @@ bool gnw_visible_override = false;
 HANDLE GNW95_mutex = nullptr;
 #endif
 
+// A self-played run (--autotest) takes no part in the one-game-at-a-time rule: several run side by side, and his own
+// game starts while they do. As in F1 (winmain.cc).
+bool GNW95_beside = false;
+
 int main(int argc, char* argv[])
 {
     int rc;
 
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--autotest") == 0) {
+            GNW95_beside = true;
+        }
+    }
+
 #if _WIN32
-    GNW95_mutex = CreateMutexA(0, TRUE, "GNW95MUTEX");
-    if (GetLastError() != ERROR_SUCCESS) {
-        return 0;
+    if (!GNW95_beside) {
+        GNW95_mutex = CreateMutexA(0, TRUE, "GNW95MUTEX");
+        if (GetLastError() != ERROR_SUCCESS) {
+            return 0;
+        }
     }
 #endif
 
@@ -71,7 +84,9 @@ int main(int argc, char* argv[])
     rc = falloutMain(argc, argv);
 
 #if _WIN32
-    CloseHandle(GNW95_mutex);
+    if (GNW95_mutex != nullptr) {
+        CloseHandle(GNW95_mutex);
+    }
 #endif
 
     return rc;

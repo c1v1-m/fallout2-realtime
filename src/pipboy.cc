@@ -46,6 +46,7 @@
 #include <SDL.h>
 
 // Realtime / controller (fallout1-ce's pipboy.cc changes, ported).
+#include "rt/game/combat_rt.h"
 #include "rt/game/gamepad_ui.h"
 #include "rt/rt_hooks.h"
 
@@ -432,12 +433,13 @@ typedef struct PipboyControl {
 // START and the quick save hold were his additions or the only way to those screens; BACK hold, the run
 // to an exit and its wheel, came with that wheel (2026-11-10), and LT + D-pad, the squad orders, with
 // them (his design "B", 2026-11-11), and LT + A, the squad command mode, with it (his design "A",
-// 2026-11-12) -- a pad action nobody can find is a missing one. No drawn pad, no
+// 2026-11-12), and B + stick, the dodge, with it (his pick „postav úskok“, 2026-11-30) -- a pad action
+// nobody can find is a missing one. No drawn pad, no
 // SCREENS / MENUS / KEYBOARD pages (git history has them). On a Steam Deck the names are spelled the
 // Deck's way on the way out (ctrl_deck_names).
 static const PipboyControl ctrl_lines[] = {
     { "Left stick", "Walk" },
-    { "Right stick", "Look, aim" },
+    { "Right stick", "Look, aim, cursor" },
     { "D-pad", "Next action, scroll" },
     { "Hold Up", "Pip-Boy" },
     { "Hold Down", "Character" },
@@ -453,6 +455,7 @@ static const PipboyControl ctrl_lines[] = {
     { "A", "Confirm, action" },
     { "B", "Cancel" },
     { "B hold", "Drugs, items" },
+    { "B + stick", "Dodge" },
     { "X hold", "Run" },
     { "Y", "Swap hands" },
     { "Y hold", "Weapons, ammo" },
@@ -761,10 +764,15 @@ bool pipboy_controls_row(int index, char* button, size_t buttonSize, char* actio
         }
     }
     if (entry->action != nullptr) {
+        // MODS "Combat" Turn-based: the same hold ends his turn, and the fight when the original's END COMBAT would.
+        const char* actionText = entry->action;
+        if (strcmp(actionText, "End combat") == 0 && combat_rt_turn_based()) {
+            actionText = "End turn";
+        }
         if (deck) {
-            ctrl_deck_names(entry->action, action, actionSize);
+            ctrl_deck_names(actionText, action, actionSize);
         } else {
-            snprintf(action, actionSize, "%s", entry->action);
+            snprintf(action, actionSize, "%s", actionText);
         }
     }
     return true;

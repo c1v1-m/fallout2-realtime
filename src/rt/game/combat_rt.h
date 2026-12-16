@@ -334,6 +334,8 @@ void combat_rt_set_tracer_look(float lengthHexes, int r, int g, int b, bool unde
 // Awareness perk (the default), 2 = always.
 void combat_rt_set_blast_ring(int mode);
 int combat_rt_get_blast_ring();
+void combat_rt_set_shot_trail(bool on); // the MODS row "Shot trails" (fading copies behind rockets, plasma, thrown items)
+bool combat_rt_get_shot_trail();
 // actions.cc, as a projectile's flight is launched: the tile it flies to (where its blast ring sits).
 void combat_rt_flight_launched(Object* projectile, int tile);
 bool combat_rt_weapon_amnesty();
@@ -352,6 +354,23 @@ void combat_rt_set_script_turns(bool enabled);
 bool combat_rt_get_script_turns();
 void combat_rt_set_free_move(bool enabled);
 bool combat_rt_get_free_move();
+
+// THE DODGE (MODS "Dodge", cfg dodge): in a realtime fight, and out of any fight in both combat modes, B with the left
+// stick pushed -- the keyboard's D with the arrows -- is a quickstep that way (combat_rt.cc, the dodge's state block).
+// Never in a Turn-based fight: the original has none. The pad's hook asks with the stick (screen space, y down); the
+// keyboard asks with fromKeyboard and the arrows are read when it is acted on, on the frame's tick.
+void combat_rt_request_dodge(float x, float y, bool fromKeyboard);
+// True while his dodge's slide owns the dude (action_attack spares it like a reload: an enemy's swing
+// starting does not end it; the commit decides what the blow does).
+bool combat_rt_dude_dodging(Object* critter);
+void combat_rt_set_dodge(bool enabled);
+bool combat_rt_get_dodge();
+// A blast that is no attack in flight (actionExplode: a charge, a trap, a script's explosion) inside his dodge's
+// i-frames: true when `critter` is the dude then (not the blast's target), and the dude off the extras' list.
+// (Attack is combat_defs.h's; declared, not included -- that header drags the whole F1 compat layer in.)
+struct Attack;
+bool combat_rt_dodge_spares(Object* critter);
+void combat_rt_dodge_spare_extras(struct Attack* attack);
 // Free movement: the offset the dude stands at on his tile, for dude_stand to keep instead of
 // re-centring him. False = re-centre as vanilla (free movement off, or he is on another tile).
 bool combat_rt_dude_rest_offset(int* x, int* y);
@@ -510,7 +529,9 @@ void combat_rt_validate_who_hit_me(Object* a, Object* b);
 // isInCombat() becomes false and the map transition proceeds) instead of the vanilla
 // "in combat -> game_user_wants_to_quit = 1" path, which boots the player to the main menu.
 void combat_rt_end_for_map_exit();
-// The dude was just put down elsewhere on the map (map.cc mapHandleTransition): he stands, free movement starts afresh.
+// The dude was just put down elsewhere on the map (map.cc mapHandleTransition; an elevator to another floor of the same
+// map, scripts.cc scriptsHandleRequests; mid-dodge also a script's move_to, interpreter_extra.cc): he stands, a dodge he
+// was in ends, free movement starts afresh. Both modes.
 void combat_rt_dude_teleported();
 
 // op_terminate_combat in realtime: end the engagement unconditionally (the script decided), instead
@@ -570,10 +591,37 @@ void combat_rt_set_realtime_pending(int realtime);
 void combat_rt_apply_combat_mode(const char* why);
 
 // _combat_begin, Turn-based only: an original fight starts. What the world layer was doing to the dude
-// stops here (the free mover, a cut weapon swap, a queued loot walk, the HP roll only the main loop
+// stops here (the free mover, a dodge, a cut weapon swap, a queued loot walk, the HP roll only the main loop
 // ticks, a radial wheel and its pause of the engine's background processes) and he stands on his hex's
 // centre, where vanilla's hex steps start.
 void combat_rt_tb_fight_begin();
+
+// THE PAD IN A TURN-BASED FIGHT (MODS "Combat", D6). The fight blocks inside _combat(), so gamepad_ui pumps
+// these from its loops: on the dude's turn (_combat_input) the left stick's hex walk at the original's AP, the
+// LT lock (the realtime picker over the original's enemies), RT = _combat_attack_this on the locked one (one
+// press, one attack), R3 = the original's called-shot window, and the camera; in its waits the camera only.
+void combat_rt_tb_turn_begin();
+// `ready`: his bar is on and his body free -- nothing new starts otherwise (his own walk still extends).
+void combat_rt_tb_turn_tick(bool ready);
+void combat_rt_tb_turn_end();
+void combat_rt_tb_cam_tick();
+// Between fights in Turn-based (main.cc, the main loop's top level): LT, RT and R3 -- an RT on someone opens
+// the fight the original way, which then runs inside this call.
+void combat_rt_tb_world_tick();
+// The follow camera owns the view: always in realtime and between fights; in a Turn-based fight only while
+// the pad drives (a mouse player scrolls by the edge there, as in the original). game_mouse's edge scroll asks.
+bool combat_rt_follow_cam_on();
+
+// THE CURSOR ON HIS TURN in a turn-based fight (right stick, or a Steam Deck's trackpad; combat_rt.cc).
+bool combat_rt_tb_cursor_on();
+// The stick (or a real mouse beside the pad) moves it: up if it was not.
+void combat_rt_tb_cursor_wake(bool stick);
+// The enemy a click would attack, or NULL.
+Object* combat_rt_tb_cursor_target();
+// Is the pointer over the world, not over the bar or a window?
+bool combat_rt_tb_cursor_over_world();
+// May the original's edge scroll run for it (`atEdge`: the pointer is on the screen's edge)?
+bool combat_rt_tb_cursor_edge(bool atEdge);
 
 // True while the player is actively feeding movement input (within a short grace
 // window of the last WASD/stick step). actions.cc uses this to suppress the dude's
@@ -675,6 +723,7 @@ bool combat_rt_request_throw(Object* target);
 bool combat_rt_quick_throw_hit_mode(int* hitMode);
 bool combat_rt_player_attack_pending();
 bool combat_rt_dude_targeted();
+Object* combat_rt_dude_attacker();
 bool combat_rt_dude_attacking();
 
 } // namespace fallout

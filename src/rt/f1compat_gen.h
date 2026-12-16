@@ -314,6 +314,8 @@ static inline void win_draw_rect(int win, const Rect* rect) { windowRefreshRect(
 static inline int win_width(int win) { return windowGetWidth(win); }
 // win_height (plib/gnw/gnw.h)
 static inline int win_height(int win) { return windowGetHeight(win); }
+// item_mp_cost (game/item.h)
+static inline int item_mp_cost(Object* obj, int hit_mode, bool aiming) { return itemGetActionPointCost(obj, hit_mode, aiming); }
 // item_w_mp_cost (game/item.h)
 static inline int item_w_mp_cost(Object* critter, int hit_mode, bool aiming) { return weaponGetActionPointCost(critter, hit_mode, aiming); }
 // obj_turn_off_outline (game/object.h)
@@ -334,6 +336,7 @@ static inline void scr_set_ext_param(int a1, int a2) { scriptSetFixedParam(a1, a
 static inline int exec_script_proc(int sid, int proc) { return scriptExecProc(sid, proc); }
 // obj_inc_frame (game/object.h)
 static inline int obj_inc_frame(Object* obj, Rect* rect) { return objectSetNextFrame(obj, rect); }
+static inline int obj_dec_frame(Object* obj, Rect* rect) { return objectSetPrevFrame(obj, rect); } // the backpedal (2026-12-16)
 // scr_chk_spatials_in (game/scripts.h)
 static inline bool scr_chk_spatials_in(Object* obj, int tile, int elevation) { return scriptsExecSpatialProc(obj, tile, elevation); }
 // critter_kill_count_type (game/critter.h)
@@ -488,3 +491,9 @@ static inline void dump_screen() { takeScreenshot(); }
 static inline int make_straight_path_func(Object* a1, int from, int to, StraightPathNode* pathNodes, Object** a5, int a6, PathBuilderCallback* callback) { return _make_straight_path_func(a1, from, to, pathNodes, a5, a6, callback); }
 // tile_num (game/tile.h)
 static inline int tile_num(int x, int y, int elevation, bool ignoreBounds = false) { return tileFromScreenXY(x, y, elevation, false); }
+// combat_whose_turn (game/combat.h)
+static inline Object* combat_whose_turn() { return _combat_whose_turn(); }
+// combat_attack_this (game/combat.h)
+static inline void combat_attack_this(Object* a1) { _combat_attack_this(a1); }
+// critter_compute_ap_from_distance (game/critter.h)
+static inline int critter_compute_ap_from_distance(Object* critter, int distance) { return critterGetMovementPointCostAdjustedForCrippledLegs(critter, distance); }

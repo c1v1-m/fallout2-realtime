@@ -1,0 +1,34 @@
+# A SLIDE ONTO AN EXIT GRID TO ANOTHER FLOOR OF THE SAME MAP ENDS THE DODGE WHOLE (2026-11-30, the dodge's review). Such a
+# grid loads nothing (the raiders' cave mouth kind): mapHandleTransition moves him and calls combat_rt_dude_teleported,
+# whose reg_anim_clear cannot end the dodge's PRIORITIZED pose -- it played on unowned at its bound of a frame per half
+# second, the dude frozen in the duck on the new floor and busy for ~3.5 s. Staged with mapgo to the same map, floor 1,
+# 60 ms into the slide, the stick let go first (as after a tapped dodge); then nothing for 4 s, then a walk.
+# `screen` = the presented frame:   1 0.5 s after arriving   2 1.5 s after   3 2.9 s after
+name dodge-teleport
+map KLADWTWN.MAP
+seed 1
+duration 12
+cleararea 300
+dude tile 24679 rot 4
+dude stat AG 10
+dude hp 300
+
+spawn 16777221 25077 rot 4 hostile
+
+axis 2000 LX 32767
+tap +40 B
+axis +30 LX 0
+mapgo +30 KLADWTWN.MAP 24679 1
+screen 2600
+screen 3600
+screen 5000
+# then walk
+axis 7000 LX -32767
+axis +600 LX 0
+note +1500 end
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=3
+expect \[ACTION/dodge-end\] n=1 why=teleported .*now=0
+expect \[FLOW/dude-teleported\] .*anim=0
+expect \[INPUT/stick\]

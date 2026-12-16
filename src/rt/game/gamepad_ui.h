@@ -117,6 +117,9 @@ bool gamepad_ui_set_buttons_owned(bool owned);
 // DONE, B on CANCEL...) must not go on to act in the world or the screen under it. The edge trackers that never
 // see the input epoch (the wheels, the use-on hold) read such a button as up.
 void gamepad_ui_spend_held_buttons();
+// combat_rt refused the dodge the pad's B + left stick asked for (combat_rt_request_dodge): that B's HOLD is the drug
+// wheel's again. Its tap stays spent.
+void gamepad_ui_dodge_refused();
 void gamepad_ui_set_suppress_snap(bool active);
 // Set while a pre-game modal screen with no live session is up (the death scene): the gameplay
 // shortcuts must not fire into a game that main_reset_system has already torn down.
@@ -162,6 +165,16 @@ bool gamepad_ui_get_left_stick(float* x, float* y);
 // Read by gmouse's skill-cursor dispatch, which otherwise reverts to MOVE after one use. B cancels
 // it (gpui_button_shortcuts), so a sticky cursor is never a state you are stuck in.
 bool gamepad_ui_skill_cursor_sticky();
+
+// MODS "Combat" Turn-based: the pad inside the original's fight, which blocks in _combat() so gamepad_ui_tick
+// does not run. combat.cc calls these: _turn_begin / _turn_tick / _turn_end around and inside the dude's input
+// loop (_combat_input), _wait_tick in _combat_turn_run (enemy turns, his own last steps: the camera only), and
+// combat_rt_tb_fight_begin calls _fight_begin (nothing the hook queued for the main loop survives into it).
+void gamepad_ui_tb_fight_begin();
+void gamepad_ui_tb_turn_begin();
+void gamepad_ui_tb_turn_tick();
+void gamepad_ui_tb_turn_end();
+void gamepad_ui_tb_wait_tick();
 
 // The object the pad has the armed use-on / skill crosshair glued on, or NULL to let the pixel under
 // the pointer decide (gmouse reads it on the click). See gpui_tpick_stick.

@@ -22,6 +22,7 @@ char* perkGetDescription(int perk);
 int perkGetFrmId(int perk);
 void perkAddEffect(Object* critter, int perk);
 void perkRemoveEffect(Object* critter, int perk);
+void perkSetDudeRank(int perk, int rank);
 int perkGetSkillModifier(Object* critter, int skill);
 
 // Returns true if perk is valid.

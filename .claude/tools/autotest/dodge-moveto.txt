@@ -1,0 +1,31 @@
+# A SCRIPT THAT PUTS HIM DOWN ELSEWHERE IN THE MIDDLE OF A DODGE ENDS IT (2026-12-14, with dodge-elevator; Fallout 1 has
+# the same in its op_move_to). Two spatials of the game move the dude: the Guardian of Forever (ecGrdFrv.int, tile 16893:
+# move_to the other floor of RNDFORVR) and Lloyd's grave in Golgotha. The spatial runs inside the slide's own step, and the
+# slide went on from the tile he came out on -- the rest of its two hexes, its i-frames and the spatial scripts on its way.
+# From two steps away (17293) B + stick up-left dodges into the Guardian, the stick let go on the way (the script's fade
+# holds the timeline, and a stick still pushed after it would walk him): opMoveTo ends the dodge (combat_rt_dude_teleported)
+# and he stands on the tile he came out on. `screen` = the presented frame:   1 on the other side
+name dodge-moveto
+map RNDFORVR.MAP
+mapscript on
+seed 1
+duration 9
+cleararea 300
+gvar 602 0
+dude tile 17293 rot 5
+dude hp 300
+
+axis 2000 LX -26214
+axis 2000 LY -19660
+tap +60 B
+axis +30 LX 0
+axis +0 LY 0
+screen 5000
+note 7500 end
+
+# the checks (run.js)
+expect \[ACTION/dodge\] n=1 .*cost=0
+expect \[FLOW/fm-spatial\] tile=16893 dodge=1
+expect \[ACTION/dodge-end\] n=1 why=teleported .*tile=17512 elev=1
+expect-not \[ACTION/dodge-end\] n=1 why=(done|blocked|taken|map)
+expect \[STATE/critter\] DUDE pid=\d+ tile=17512 x=0 y=0 .*anim=0 .*busy=0

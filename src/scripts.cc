@@ -1113,6 +1113,11 @@ int scriptsHandleRequests()
                     reg_anim_clear(gDude);
                     objectSetRotation(gDude, ROTATION_SE, nullptr);
                     _obj_attempt_placement(gDude, tile, elevation, 0);
+                    // Realtime build: a ride on the same map loads nothing, so a dodge he rode in on ends here -- its slide
+                    // went on over the new floor -- and his walk starts afresh (as map.cc mapHandleTransition's floors).
+                    if (combat_rt_module_active()) {
+                        combat_rt_dude_teleported();
+                    }
                 } else {
                     Object* elevatorDoors = objectFindFirstAtElevation(gDude->elevation);
                     while (elevatorDoors != nullptr) {
@@ -1128,6 +1133,11 @@ int scriptsHandleRequests()
                     reg_anim_clear(gDude);
                     objectSetRotation(gDude, ROTATION_SE, nullptr);
                     _obj_attempt_placement(gDude, tile, elevation, 0);
+                    // Realtime build: a ride on the same map loads nothing, so a dodge he rode in on ends here -- its slide
+                    // went on over the new floor -- and his walk starts afresh (as map.cc mapHandleTransition's floors).
+                    if (combat_rt_module_active()) {
+                        combat_rt_dude_teleported();
+                    }
 
                     if (elevatorDoors != nullptr) {
                         objectSetFrame(elevatorDoors, 0, nullptr);
