@@ -831,6 +831,11 @@ static int _obj_use_book(Object* book)
 // Light a flare.
 //
 // 0x49BBA8
+int obj_light_flare(Object* critter, Object* flare)
+{
+    return _obj_use_flare(critter, flare);
+}
+
 static int _obj_use_flare(Object* critter, Object* flare)
 {
     MessageListItem messageListItem;

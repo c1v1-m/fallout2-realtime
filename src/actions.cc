@@ -1318,6 +1318,11 @@ int _action_ranged(Attack* attack, int anim)
 
                     itemRemove(attack->attacker, weapon, 1);
                     replacedWeapon = itemReplace(attack->attacker, weapon, weaponFlags & OBJECT_IN_ANY_HAND);
+                    // AN UNLIT FLARE LIGHTS ON THE THROW (2026-12-17, his "hodil svetlici a nehorela" -> "Ano, zapal
+                    // ji", ported from Fallout 1 Realtime): vanilla flies it cold unless Use lit it first.
+                    if (weapon->pid == PROTO_ID_FLARE && obj_light_flare(attack->attacker, weapon) == 0) {
+                        trace_event(TRACE_ACTION, "flare-lit-on-throw", "id=%d pid=%d", weapon->id, weapon->pid);
+                    }
                     objectSetFid(projectile, projectileProto->fid, nullptr);
                     _cAIPrepWeaponItem(attack->attacker, weapon);
 

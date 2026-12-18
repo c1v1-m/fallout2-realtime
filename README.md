@@ -19,6 +19,7 @@ You need your own copy of Fallout 2 from [Steam](https://store.steampowered.com/
 - Every shot flies. Bullets leave tracers in a burst. Rockets and plasma you can see coming and step out of, lasers hit at once.
 - Shots are drawn as a soft, see-through blur. Rockets, plasma, laser bolts and thrown items drag a fading blur behind them (MODS **Shot trails**).
 - Aiming (LT) and walking away from the target, the Chosen One backs away facing it, a little slower.
+- Throwing an unlit flare lights it first, so it lands burning.
 - Enemies fight smarter. They wait for each other and come round a corner together, cover the door you are holding, shoot from where they can see you, reload out of your sight, jump clear of grenades and step out of your line of fire. They see you only in the open, lose you when you get out of sight and search where they saw you last.
 - At most two enemies attack you at the same time, and two each of your followers. The rest wait their turn.
 - Your stats decide how fast you swing, aim and reload. Agility brings your action points back faster.
