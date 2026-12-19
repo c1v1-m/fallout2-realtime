@@ -1,51 +1,37 @@
-# TURN-BASED CHOSEN IN A REALTIME FIGHT THAT ENDS WHILE HE LIES KNOCKED DOWN (found 2026-12-14, one build with the dodge).
-# START, X, B in the fight: the switch waits for its end. Then he is knocked down and the raider, the only foe, is knocked
-# out, which ends the fight. Taken on the next frame the switch left him on the ground for good (only realtime's reaction
-# pass gets a body up), the combat box open and lit (END TURN out of a fight), and the map scripts without the look they
-# get when a fight ends. It waits for all of it now: the map scripts' look, he gets up, and then Turn-based.
-# LT is held over the switch: the lock goes with the old mode, and its crosshair must not stay behind when LT is let go.
-# The knockdown and the knockout are the test ones (`sethp ... knock` / `ko`).
+# TURN-BASED CHOSEN IN A REALTIME FIGHT WHILE HE LIES KNOCKED DOWN (found 2026-12-14; since 2026-12-18 the switch comes
+# in the middle of the fight, his "Ano, hned"). Taken while he lay there, the switch left him on the ground for good
+# (only realtime's reaction pass gets a body up). It waits for him to get up, and then the fight goes Turn-based with the
+# raider in it and his turn first. LT is held over the switch: the lock goes with the old mode.
+# The knockdown is the test one (`sethp ... knock`).
 # ⚠️ X writes fallout2.cfg (realtime_combat 0): only through scratchpad tbdodge/tools/run.sh, which plays in a copy.
-# `screen` = the presented frame:
-#   1 Turn-based, on his feet, the combat box shut, no crosshair   2 mid-dodge
+# `screen` = the presented frame: 1 his Turn-based turn, on his feet
 name tb-switch-fight-end
 map DESERT1.MAP
 seed 1
-duration 20
+duration 16
 dude tile 20100 rot 2
 dude stat AG 8
 dude hp 900
 
 spawn 16777455 23300 rot 5 wield 4 hostile hp 400
 
-open 2000 options
+axis 2500 LT 32767
+sethp 16777216 100 3.0 knock
+open 3200 options
 tap +900 X
 tap +900 B
-sethp 16777216 100 6.0 knock
-sethp 16777455 100 6.1 ko
-axis 5000 LT 32767
 axis 12500 LT -32768
-
-screen 14000
-axis +300 LX 32767
-axis +700 LX 0
-axis +800 LX -32767
-tap +60 B
-axis +100 LX 0
-screen +20
-note +1500 end
+screen 13000
+note +1000 end
 
 expect autotest\] start combat=rt
 expect \[FLOW/pause-combat\] value=turn-based by=pause-x
 expect \[FLOW/combat-enter\]
-expect \[FLOW/combat-exit\]
-expect \[FLOW/combat-exit-map-update\]
+expect \[FLOW/combat-switch-wait\]
 expect \[COMBAT/react\] pid=16777216 id=18000 standing->none
-expect-count 1 \[FLOW/combat-switch\] to=turn-based .*crosshair=1
-expect \[INPUT/stick\] ang=0 .*blocked=0
-expect \[ACTION/dodge\] n=1 ang=180 .*cost=0
-expect \[ACTION/dodge-end\] n=1 why=done moved=2\.00
-expect-not \[ACTION/dodge-refused\]
-expect-not \[COMBAT/tb-begin\]
-expect-count 2 autotest\] screen t=
+expect-count 1 \[FLOW/combat-switch\] to=turn-based .*mid=1 join=1
+expect \[COMBAT/tb-switch-join\] joined=1 com=2
+expect \[COMBAT/tb-turn\] round=1 who=DUDE
+expect-not \[FLOW/combat-exit\]
+expect-count 1 autotest\] screen t=
 expect \[FLOW/autotest\] end why=time .* modal=-1

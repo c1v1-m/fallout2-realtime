@@ -3267,6 +3267,10 @@ void _combat_turn_run()
 // Why the dude's last turn loop ended (_combat_input), for the Turn-based trace ([COMBAT/tb-turn-end]).
 static const char* combat_input_why = "end-turn";
 
+// His turn ended the fight loop for a switch to Realtime (MODS "Combat", 2026-12-18): _combat() lets go without
+// vanilla's fight end -- no victory line, no map-script pass -- and the enemies come after him in Realtime.
+static bool combat_tb_switch_out = false;
+
 // MODS "Combat" Turn-based: the dude's input loop is open (_combat_input) -- his turn, the one place the pad
 // may act in a fight -- and how many of them there have been, so a test can wait for the NEXT one.
 static bool combat_tb_input_open = false;
@@ -3313,6 +3317,14 @@ static int _combat_input()
 
         if (_combat_end_due_to_load != 0) {
             combat_input_why = "load";
+            break;
+        }
+
+        // MODS "Combat" switched to Realtime on his turn (the pause menu's X): the fight loop lets go once his own
+        // step or blow has played out, and Realtime takes the fight on (combat_rt_tb_switch_out_wanted).
+        if (combat_rt_tb_switch_out_wanted() && _combat_turn_running <= 0 && !animationIsBusy(gDude)) {
+            combat_input_why = "switch";
+            combat_tb_switch_out = true;
             break;
         }
 
@@ -3368,6 +3380,10 @@ static int _combat_input()
     }
 
     if (_game_user_wants_to_quit != 0 || v4 != 0 || _combat_end_due_to_load != 0) {
+        return -1;
+    }
+
+    if (combat_tb_switch_out) {
         return -1;
     }
 
@@ -3729,6 +3745,30 @@ void _combat(CombatStartData* csd)
             }
             _combat_sequence_init(attacker, defender);
 
+            // A Realtime fight switched to Turn-based (MODS "Combat"): who fought there fights here from the first
+            // round, after the dude, each at the target it had.
+            if (combat_rt_tb_switch_join_pending()) {
+                int joined = 0;
+                for (int index = _list_com; index < _list_com + _list_noncom; index++) {
+                    Object* obj = _combat_list[index];
+                    Object* target = nullptr;
+                    if (obj == gDude || !combat_rt_tb_switch_joiner(obj, &target)
+                        || (obj->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0) {
+                        continue;
+                    }
+                    _combat_list[index] = _combat_list[_list_com];
+                    _combat_list[_list_com] = obj;
+                    _list_com += 1;
+                    _list_noncom -= 1;
+                    if (target != nullptr) {
+                        _critter_set_who_hit_me(obj, target);
+                    }
+                    joined++;
+                }
+                combat_rt_tb_switch_join_done();
+                trace_event(TRACE_COMBAT, "tb-switch-join", "joined=%d com=%d", joined, _list_com);
+            }
+
             // [COMBAT/tb-begin] (MODS "Combat" Turn-based): who opened the fight on whom, and who is in it.
             if (combat_rt_turn_based()) {
                 trace_event(TRACE_COMBAT, "tb-begin", "resume=0 atk=%d atkPid=%d def=%d defPid=%d com=%d noncom=%d total=%d first=%d",
@@ -3801,6 +3841,31 @@ void _combat(CombatStartData* csd)
         if (_combat_end_due_to_load) {
             gameUiEnable();
             gameMouseSetMode(GAME_MOUSE_MODE_MOVE);
+        } else if (combat_tb_switch_out) {
+            // Switched to Realtime: who was after whom goes on there (_combat_over forgets it), the XP of the kills
+            // so far is his without the victory line, and the map scripts wait for the fight's real end.
+            int dudeTeam = gDude->data.critter.combat.team;
+            for (int index = 0; index < _list_com; index++) {
+                Object* critter = _combat_list[index];
+                if (critter == gDude || (critter->data.critter.combat.results & DAM_DEAD) != 0) {
+                    continue;
+                }
+                Object* target = critter->data.critter.combat.whoHitMe;
+                if (target == nullptr && critter->data.critter.combat.team != dudeTeam) {
+                    target = gDude;
+                }
+                if (target != nullptr && target->data.critter.combat.team != critter->data.critter.combat.team) {
+                    combat_rt_tb_switch_note_enemy(critter, target);
+                }
+            }
+            if (_combat_exps > 0 && !critterIsDead(gDude)) {
+                pcAddExperience(_combat_exps);
+            }
+            _combat_exps = 0;
+            _gmouse_disable_scrolling();
+            interfaceBarEndButtonsHide(true);
+            _gmouse_enable_scrolling();
+            _combat_over();
         } else {
             _gmouse_disable_scrolling();
             interfaceBarEndButtonsHide(true);
@@ -3809,6 +3874,7 @@ void _combat(CombatStartData* csd)
             scriptsExecMapUpdateProc();
         }
 
+        combat_tb_switch_out = false;
         _combat_end_due_to_load = 0;
 
         if (_game_user_wants_to_quit == 1) {

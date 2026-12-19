@@ -28,6 +28,7 @@ You need your own copy of Fallout 2 from [Steam](https://store.steampowered.com/
 - New perk, Perfect Dodge (level 9, Agility 7): dodge an attack at the last moment and time slows down, and the dodge costs nothing.
 - The damage floats up over whoever was hit, in the game's own floating text, white to red by how hard. A critical hit shakes and pulses, and the use icon steps aside so a number is never hidden behind it. It can be switched off in MODS.
 - Wild Wasteland, a joke you can switch on in MODS: every tenth death rewinds like a video tape, back to your last save.
+- **Turn-based combat (work in progress).** Switch between real time and turns with X in the pause menu or MODS **Combat**, also in the middle of a fight. Expect rough edges.
 - In turn-based fights, lines on the ground show how far you can walk and from where you can still attack, and a strip at the top shows who is next.
 - The whole game plays on a gamepad: fighting, looting, barter, dialogue, the world map, the Pip-Boy, character selection, the character screen and your followers' combat settings.
 - With a pad in, the screens show its buttons: the interface bar, the inventory and loot windows, dialogue and barter, the timer on explosives, character selection and the character screen. The action icon carries an A, and arrows on it mark when the D-pad has more to offer.
