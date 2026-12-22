@@ -17,7 +17,7 @@
 
 set -u
 
-VERSION="0.2.0" # kept equal to REALTIME_VERSION (src/rt/rt_version.h)
+VERSION="0.2.1" # kept equal to REALTIME_VERSION (src/rt/rt_version.h)
 MARKER="Fallout 2 Realtime" # RT_GAME_TITLE: every build of the game carries it; Steam's launcher does not
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GAME_EXE="$HERE/fallout2-realtime.exe"
